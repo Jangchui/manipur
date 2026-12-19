@@ -1,0 +1,30 @@
+name: manipur_customer_app
+description: Manipur Super-App — Customer Android App (Ride first; Food & Parcel feature-flagged).
+version: 0.1.0+1
+publish_to: none
+
+environment:
+  sdk: ">=3.3.0 <4.0.0"
+  flutter: ">=3.19.0"
+
+dependencies:
+  flutter:
+    sdk: flutter
+  manipur_core:
+    path: ../../packages/flutter-core
+  flutter_map: ^8.0.0
+  latlong2: ^0.9.0
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^4.0.0
+
+flutter:
+  uses-material-design: true
+  # Download NotoSansMeeteiMayek-Regular.ttf from Google Fonts into assets/fonts/
+  # and uncomment below to guarantee zero tofu boxes (□) on Android 8–10 devices.
+  # fonts:
+  #   - family: NotoSansMeeteiMayek
+  #     fonts:
+  #       - asset: assets/fonts/NotoSansMeeteiMayek-Regular.ttf

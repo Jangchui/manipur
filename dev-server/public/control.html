@@ -1,0 +1,499 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Manipur Super-App — Admin Server Console</title>
+  <style>
+    :root {
+      --bg: #f1f5f9;
+      --bg-grad: linear-gradient(180deg, #ebf3ff 0%, #f8fafc 45%, #f1f5f9 100%);
+      --surface: #f8fafc;
+      --card: #ffffff;
+      --ink: #0f172a;
+      --muted: #64748b;
+      --line: #e2e8f0;
+      --accent: #1d4ed8;
+      --accent-dark: #1e3a8a;
+      --accent-grad: linear-gradient(135deg, #0f2b5b 0%, #1d4ed8 55%, #0ea5e9 100%);
+      --ok-bg: #dcfce7;
+      --ok: #15803d;
+      --warn-bg: #fef3c7;
+      --warn: #b45309;
+      --err-bg: #fee2e2;
+      --err: #dc2626;
+      --red-solid: #dc2626;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; min-height: 100vh; font-family: system-ui, -apple-system, sans-serif; background: var(--bg-grad); color: var(--ink); line-height: 1.45; }
+    header {
+      background: var(--accent-grad); color: #fff; padding: 14px 20px;
+      display: flex; flex-wrap: wrap; gap: 10px; align-items: center; justify-content: space-between;
+      position: sticky; top: 0; z-index: 20; box-shadow: 0 8px 24px -6px rgba(0, 114, 255, 0.28);
+    }
+    header h1 { margin: 0; font-size: 18px; }
+    .sub { font-size: 12px; color: #e0f2fe; }
+    .header-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+    .pill {
+      display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px;
+      border-radius: 999px; font-size: 12px; font-weight: 600; background: rgba(255,255,255,0.2);
+    }
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: #4ade80; }
+    .dot.paused { background: #fca5a5; }
+    nav.tabs {
+      max-width: 1280px; margin: 14px auto 0; padding: 0 16px;
+      display: flex; flex-wrap: wrap; gap: 6px;
+    }
+    nav.tabs button {
+      background: var(--surface); color: var(--ink); border: 1px solid var(--line);
+      border-radius: 8px; padding: 8px 14px; font-size: 13px; font-weight: 600; cursor: pointer;
+    }
+    nav.tabs button.active { background: var(--accent-grad); color: #fff; border-color: transparent; }
+    main { max-width: 1280px; margin: 12px auto 32px; padding: 0 16px; display: grid; gap: 16px; }
+    .tab-panel { display: none; gap: 16px; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); }
+    .tab-panel.active { display: grid; }
+    .card { background: var(--card); border: 1px solid var(--line); border-radius: 18px; padding: 18px; box-shadow: 0 12px 28px -8px rgba(29, 78, 216, 0.10), 0 2px 6px rgba(15, 23, 42, 0.04); }
+    .full { grid-column: 1 / -1; }
+    .card h2 { margin: 0 0 10px; font-size: 15px; display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .meters { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; margin-top: 8px; }
+    .meter-box { background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; }
+    .meter-top { display: flex; justify-content: space-between; font-size: 12px; font-weight: 600; margin-bottom: 6px; }
+    .bar { height: 8px; background: #bae6fd; border-radius: 999px; overflow: hidden; }
+    .bar > div { height: 100%; background: var(--accent-grad); transition: width 0.25s ease; }
+    .bar.warn > div { background: #d97706; }
+    .bar.err > div { background: var(--red-solid); }
+    .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; margin-top: 10px; }
+    .kpi { background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 9px 11px; }
+    .kpi .label { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.03em; }
+    .kpi .value { font-size: 17px; font-weight: 700; margin-top: 2px; }
+    .kpi .note { font-size: 11px; color: var(--muted); margin-top: 2px; }
+    .chip-row { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; align-items: center; }
+    .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 700; white-space: nowrap; }
+    .ok { background: var(--ok-bg); color: var(--ok); }
+    .warn { background: var(--warn-bg); color: var(--warn); }
+    .err { background: var(--err-bg); color: var(--err); }
+    .flag-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(195px, 1fr)); gap: 8px; margin-top: 8px; }
+    .flag-item { background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; display: flex; justify-content: space-between; align-items: center; gap: 8px; font-size: 12px; }
+    button {
+      background: var(--accent-grad); color: #fff; border: none; border-radius: 8px;
+      padding: 7px 12px; font-size: 12px; font-weight: 600; cursor: pointer; font-family: inherit;
+    }
+    button:hover { background: var(--accent-dark); }
+    button.secondary { background: var(--surface); color: var(--ink); border: 1px solid var(--line); }
+    button.secondary:hover { background: #bae6fd; }
+    button.danger { background: var(--red-solid); }
+    button.danger:hover { background: #b91c1c; }
+    button.small { padding: 4px 9px; font-size: 11px; }
+    .row { display: flex; gap: 8px; flex-wrap: wrap; }
+    .row > button { flex: 1; min-width: 120px; }
+    .table-wrap { overflow-x: auto; max-height: 380px; overflow-y: auto; }
+    table { width: 100%; border-collapse: collapse; font-size: 12px; }
+    th, td { border-bottom: 1px solid var(--line); padding: 7px 6px; text-align: left; vertical-align: top; }
+    th { color: var(--muted); font-size: 11px; text-transform: uppercase; position: sticky; top: 0; background: var(--card); }
+    code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; color: var(--accent-dark); }
+    select { padding: 4px 8px; border-radius: 6px; border: 1px solid var(--line); background: #fff; color: var(--ink); font-size: 12px; }
+    .banner { padding: 10px 20px; background: var(--err-bg); color: var(--err); border-bottom: 1px solid #fecaca; font-weight: 600; font-size: 13px; display: none; }
+    #toast { position: fixed; right: 16px; bottom: 16px; background: var(--accent-dark); color: #fff; padding: 9px 14px; border-radius: 8px; font-size: 13px; font-weight: 600; display: none; z-index: 50; box-shadow: 0 8px 20px rgba(0,0,0,0.2); }
+    #toast.error { background: var(--red-solid); }
+    .muted { color: var(--muted); font-size: 12px; }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <h1>Manipur Super-App — Admin Server Console</h1>
+      <div class="sub" id="subtitle">Connecting to live server…</div>
+    </div>
+    <div class="header-actions">
+      <span class="pill"><span class="dot" id="condDot"></span><span id="condBadge">CHECKING</span></span>
+      <span class="pill" id="reloadBadge">Reload #—</span>
+      <button class="secondary" onclick="refreshAll()">Refresh</button>
+      <button class="secondary" id="autoBtn" onclick="toggleAuto()">Auto: ON (3s)</button>
+      <button class="secondary" id="logoutBtn" style="display:none;" onclick="logoutAdmin()">Sign Out</button>
+    </div>
+  </header>
+  <div class="banner" id="zoneBanner"></div>
+
+  <div id="authCard" class="card" style="max-width:420px;margin:28px auto;display:none;">
+    <h2><span>Admin Sign In</span><span class="badge ok">Login</span></h2>
+    <label style="display:block;font-size:12px;color:var(--muted);margin-top:6px;">Username</label>
+    <input id="adminUser" type="text" autocomplete="username" style="width:100%;padding:9px;border:1px solid var(--line);border-radius:8px;margin-top:4px;" />
+    <label style="display:block;font-size:12px;color:var(--muted);margin-top:10px;">Password</label>
+    <input id="adminPass" type="password" autocomplete="current-password" style="width:100%;padding:9px;border:1px solid var(--line);border-radius:8px;margin-top:4px;" onkeydown="if(event.key==='Enter') loginAdminPassword();" />
+    <div class="row" style="margin-top:12px;">
+      <button onclick="loginAdminPassword()">Sign In</button>
+    </div>
+    <div id="authErr" class="muted" style="color:var(--err);margin-top:8px;"></div>
+  </div>
+
+  <nav class="tabs" id="mainTabs">
+    <button class="active" onclick="showTab('monitor', this)">Monitor &amp; Counters</button>
+    <button onclick="showTab('controls', this)">Controls &amp; Flags</button>
+    <button onclick="showTab('dispatch', this)">Dispatch Board</button>
+    <button onclick="showTab('traffic', this)">Live Traffic &amp; Events</button>
+    <button onclick="showTab('kyc', this)">KYC &amp; DPDP</button>
+    <button onclick="showTab('ledger', this)">Ledger</button>
+  </nav>
+
+  <main>
+    <!-- TAB 1: Monitor & Counters -->
+    <div id="tab-monitor" class="tab-panel active">
+      <section class="card full">
+        <h2><span>Server Condition Monitor</span><span class="muted" id="condReasons">Collecting metrics…</span></h2>
+        <div class="meters">
+          <div class="meter-box"><div class="meter-top"><span>RAM Usage</span><span id="ramLabel">—</span></div><div class="bar" id="ramBar"><div id="ramFill" style="width:0%"></div></div></div>
+          <div class="meter-box"><div class="meter-top"><span>Swap Usage</span><span id="swapLabel">—</span></div><div class="bar" id="swapBar"><div id="swapFill" style="width:0%"></div></div></div>
+          <div class="meter-box"><div class="meter-top"><span>Disk Usage</span><span id="diskLabel">—</span></div><div class="bar" id="diskBar"><div id="diskFill" style="width:0%"></div></div></div>
+        </div>
+        <div class="kpis">
+          <div class="kpi"><div class="label">CPU Load (1/5/15m)</div><div class="value" id="kpiLoad">—</div></div>
+          <div class="kpi"><div class="label">Uptime / PID</div><div class="value" id="kpiUptime">—</div></div>
+          <div class="kpi"><div class="label">Requests (4xx/5xx)</div><div class="value" id="kpiReq">—</div></div>
+          <div class="kpi"><div class="label">Latency (avg / last)</div><div class="value" id="kpiLat">—</div></div>
+          <div class="kpi"><div class="label">DB / WAL Size</div><div class="value" id="kpiDb">—</div></div>
+          <div class="kpi"><div class="label">GMV / Completion</div><div class="value" id="kpiGmv">—</div></div>
+        </div>
+      </section>
+
+      <section class="card full">
+        <h2><span>Accurate Platform Counters</span><span class="muted">Aggregate only — no personal data</span></h2>
+        <div class="kpis">
+          <div class="kpi"><div class="label">Live Connected Apps</div><div class="value" id="cntLiveApps">—</div><div class="note" id="cntLiveAppsSub">—</div></div>
+          <div class="kpi"><div class="label">Registered Users</div><div class="value" id="cntUsers">—</div><div class="note" id="cntUsersSub">—</div></div>
+          <div class="kpi"><div class="label">Providers Online</div><div class="value" id="cntProviders">—</div><div class="note" id="cntProvidersSub">—</div></div>
+          <div class="kpi"><div class="label">Rides (Active / Total)</div><div class="value" id="cntRides">—</div><div class="note" id="cntRidesSub">—</div></div>
+          <div class="kpi"><div class="label">Live Offers / Total</div><div class="value" id="cntOffers">—</div><div class="note" id="cntOffersSub">—</div></div>
+          <div class="kpi"><div class="label">Live Quotes / Total</div><div class="value" id="cntQuotes">—</div><div class="note" id="cntQuotesSub">—</div></div>
+          <div class="kpi"><div class="label">Zones / Flags</div><div class="value" id="cntZonesFlags">—</div><div class="note" id="cntLandmarks">—</div></div>
+          <div class="kpi"><div class="label">Incidents / Tickets / DPDP</div><div class="value" id="cntOps">—</div><div class="note" id="cntKyc">—</div></div>
+          <div class="kpi"><div class="label">Ledger / Audit / Events</div><div class="value" id="cntLogs">—</div><div class="note" id="cntConsents">—</div></div>
+        </div>
+        <div class="chip-row" id="roleChips"></div>
+        <div class="chip-row" id="rideChips"></div>
+      </section>
+    </div>
+
+    <!-- TAB 2: Controls -->
+    <div id="tab-controls" class="tab-panel">
+      <section class="card">
+        <h2><span>Zone Control (IMPHAL_CORE)</span><span class="badge ok" id="zoneBadge">—</span></h2>
+        <div class="muted" id="helplineLine">—</div>
+        <div class="row" style="margin-top:12px;">
+          <button class="danger" onclick="setZone('PAUSED')">PAUSE ZONE (Shutdown)</button>
+          <button onclick="setZone('ACTIVE')">RESUME ZONE</button>
+        </div>
+      </section>
+      <section class="card">
+        <h2><span>Feature Flags (SUPER_ADMIN)</span><span class="badge ok">Live</span></h2>
+        <div class="muted">Changes apply immediately across API and apps.</div>
+        <div id="flagsBox" class="flag-grid"></div>
+      </section>
+    </div>
+
+    <!-- TAB 3: Dispatch Board -->
+    <div id="tab-dispatch" class="tab-panel">
+      <section class="card full">
+        <h2><span>Unassigned / Stale Offering Rides</span><span class="muted" id="unassignedCount">—</span></h2>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Code</th><th>Source</th><th>Route</th><th>Vehicle</th><th>Fare</th><th>Action</th></tr></thead>
+            <tbody id="unassignedBody"></tbody>
+          </table>
+        </div>
+      </section>
+      <section class="card full">
+        <h2><span>Active Trips (In Progress)</span><span class="muted" id="activeTripsCount">—</span></h2>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Code</th><th>Status</th><th>Route</th><th>Driver</th><th>Fare</th><th>Action</th></tr></thead>
+            <tbody id="activeTripsBody"></tbody>
+          </table>
+        </div>
+      </section>
+    </div>
+
+    <!-- TAB 4: Live Traffic & Events -->
+    <div id="tab-traffic" class="tab-panel">
+      <section class="card full">
+        <h2><span>Live Requests Handled</span><span class="muted">Latest 80 API requests (no payloads/PII)</span></h2>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Time</th><th>Method</th><th>Path</th><th>Status</th><th>Latency</th></tr></thead>
+            <tbody id="reqBody"></tbody>
+          </table>
+        </div>
+      </section>
+      <section class="card">
+        <h2><span>Server Events</span><span class="muted">Hot-reloads &amp; errors</span></h2>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Time</th><th>Level</th><th>Event</th><th>Message</th></tr></thead>
+            <tbody id="eventsBody"></tbody>
+          </table>
+        </div>
+      </section>
+      <section class="card">
+        <h2><span>Recent Audit Actions</span><span class="muted">Summary only</span></h2>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Time</th><th>Action</th><th>Role</th><th>Resource</th></tr></thead>
+            <tbody id="auditBody"></tbody>
+          </table>
+        </div>
+      </section>
+    </div>
+
+    <!-- TAB 5: KYC & DPDP -->
+    <div id="tab-kyc" class="tab-panel">
+      <section class="card">
+        <h2><span>Provider Verification Queue</span><span class="muted">Approve / Suspend</span></h2>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Code</th><th>Vehicle</th><th>Status</th><th>Cash Owed</th><th>Action</th></tr></thead>
+            <tbody id="kycBody"></tbody>
+          </table>
+        </div>
+      </section>
+      <section class="card">
+        <h2><span>DPDP Data Requests</span><span class="muted">Deadline: 13 May 2027</span></h2>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Type</th><th>Status</th><th>Created</th><th>Action</th></tr></thead>
+            <tbody id="dpdpBody"></tbody>
+          </table>
+        </div>
+      </section>
+    </div>
+
+    <!-- TAB 6: Ledger -->
+    <div id="tab-ledger" class="tab-panel">
+      <section class="card full">
+        <h2><span>Immutable Double-Entry Ledger</span><span class="badge ok" id="ledgerStatus">—</span></h2>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Account</th><th>DR/CR</th><th>Amount</th><th>Type</th><th>Memo</th><th>Time</th></tr></thead>
+            <tbody id="ledgerBody"></tbody>
+          </table>
+        </div>
+      </section>
+    </div>
+  </main>
+  <div id="toast"></div>
+
+  <script>
+    const state = { adminToken: null, autoOn: true, timer: null, lastGen: null, idleDrivers: [], busy: false };
+    const esc = (v) => String(v ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+    const rs = (p) => '₹' + (Number(p || 0) / 100).toFixed(2);
+    const fmtBytes = (b) => { const n = Number(b || 0); return n >= 1073741824 ? `${(n/1073741824).toFixed(2)} GB` : n >= 1048576 ? `${(n/1048576).toFixed(1)} MB` : n >= 1024 ? `${(n/1024).toFixed(1)} KB` : `${n} B`; };
+    const fmtUptime = (s) => { s = Math.max(0, Number(s||0)); const h=Math.floor(s/3600), m=Math.floor((s%3600)/60), r=s%60; return h?`${h}h ${m}m`:m?`${m}m ${r}s`:`${r}s`; };
+    const fmtTime = (iso) => { if (!iso) return '—'; const d = new Date(iso); return Number.isNaN(d.getTime()) ? esc(iso) : d.toLocaleTimeString(); };
+    let toastT = null;
+    function toast(msg, isErr=false) { const el=document.getElementById('toast'); el.textContent=msg; el.className=isErr?'error':''; el.style.display='block'; clearTimeout(toastT); toastT=setTimeout(()=>{el.style.display='none';},2800); }
+    function showTab(name, btn) {
+      document.querySelectorAll('.tab-panel').forEach(p => p.classList.remove('active'));
+      document.querySelectorAll('nav.tabs button').forEach(b => b.classList.remove('active'));
+      document.getElementById(`tab-${name}`).classList.add('active');
+      if (btn) btn.classList.add('active');
+    }
+    function setMeter(id, pct, label) {
+      const c = Math.max(0, Math.min(100, Number(pct || 0)));
+      document.getElementById(`${id}Label`).textContent = label;
+      document.getElementById(`${id}Fill`).style.width = `${c}%`;
+      document.getElementById(`${id}Bar`).className = c >= 90 ? 'bar err' : c >= 75 ? 'bar warn' : 'bar';
+    }
+    async function api(path, opts = {}) {
+      const headers = { 'Content-Type': 'application/json', ...(opts.headers || {}) };
+      if (state.adminToken) headers['Authorization'] = `Bearer ${state.adminToken}`;
+      const res = await fetch(path, { ...opts, headers });
+      const json = await res.json();
+      return { status: res.status, data: json };
+    }
+    function showAuth(show) {
+      document.getElementById('authCard').style.display = show ? 'block' : 'none';
+      document.getElementById('mainTabs').style.display = show ? 'none' : 'flex';
+      document.querySelector('main').style.display = show ? 'none' : 'grid';
+      document.getElementById('logoutBtn').style.display = show ? 'none' : 'inline-block';
+    }
+    async function loginAdminPassword() {
+      const username = document.getElementById('adminUser').value.trim();
+      const password = document.getElementById('adminPass').value;
+      const errEl = document.getElementById('authErr');
+      errEl.textContent = '';
+      if (!username || !password) { errEl.textContent = 'Enter username and password.'; return; }
+      const res = await fetch('/api/v1/auth/login', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username, password }),
+      });
+      const json = await res.json();
+      if (res.status !== 200) { errEl.textContent = json.error?.message || 'Sign in failed'; return; }
+      if (!['SUPER_ADMIN', 'OPS_AGENT', 'FINANCE_ADMIN', 'SAFETY_OFFICER'].includes(json.data.user?.role)) {
+        errEl.textContent = 'Admin account required for this console.';
+        return;
+      }
+      state.adminToken = json.data.accessToken;
+      localStorage.setItem('manipur_admin_token', state.adminToken);
+      showAuth(false);
+      await refreshAll();
+      if (!state.timer && state.autoOn) state.timer = setInterval(refreshAll, 3000);
+    }
+    async function logoutAdmin() {
+      try { await api('/api/v1/auth/logout', { method: 'POST' }); } catch (_) {}
+      state.adminToken = null;
+      localStorage.removeItem('manipur_admin_token');
+      if (state.timer) { clearInterval(state.timer); state.timer = null; }
+      showAuth(true);
+    }
+    async function refreshAll() {
+      if (state.busy || !state.adminToken) return;
+      state.busy = true;
+      try {
+        const [condR, kpiR, dispR, ledR, kycR, dpdpR] = await Promise.all([
+          api('/api/v1/admin/server-condition'),
+          api('/api/v1/admin/analytics/kpis'),
+          api('/api/v1/admin/dispatch/board'),
+          api('/api/v1/admin/ledger'),
+          api('/api/v1/admin/providers/queue'),
+          api('/api/v1/admin/data-requests'),
+        ]);
+        if (condR.status === 401) { logoutAdmin(); return; }
+        if (condR.status === 200) renderCondition(condR.data.data);
+        if (kpiR.status === 200) {
+          const k = kpiR.data.data;
+          document.getElementById('kpiGmv').textContent = `${rs(k.gmvPaise)} / ${k.completionRatePct}%`;
+          document.getElementById('cntOps').textContent = `${document.getElementById('cntOps').dataset.inc || 0} / ${k.openSupportTickets} / ${k.pendingDataRequests}`;
+          document.getElementById('cntKyc').textContent = `${k.pendingKycDocs} pending KYC docs`;
+        }
+        if (dispR.status === 200) renderDispatch(dispR.data.data);
+        if (ledR.status === 200) renderLedger(ledR.data.data);
+        if (kycR.status === 200) renderKyc(kycR.data.data);
+        if (dpdpR.status === 200) renderDpdp(dpdpR.data.data);
+      } catch (e) {
+        document.getElementById('condBadge').textContent = 'OFFLINE';
+        document.getElementById('condDot').className = 'dot paused';
+      } finally {
+        state.busy = false;
+      }
+    }
+    function renderCondition(d) {
+      const cond = d.condition || {}, sys = d.system || {}, c = d.counters || {}, z = d.zone || {};
+      if (state.lastGen !== null && d.reload.generation !== state.lastGen && (d.reload.lastFile === 'index.html' || d.reload.lastFile === 'control.html')) {
+        location.reload(); return;
+      }
+      state.lastGen = d.reload.generation;
+      document.getElementById('subtitle').textContent = `${d.config.appName} • v${d.config.version} • Commission ${d.config.commissionBps/100}% • GST 9(5) ${d.config.gst9_5Bps/100}%`;
+      document.getElementById('reloadBadge').textContent = `Reload #${d.reload.generation} (${d.reload.lastFile})`;
+      document.getElementById('condBadge').textContent = cond.level || 'HEALTHY';
+      document.getElementById('condDot').className = cond.level === 'HEALTHY' ? 'dot' : 'dot paused';
+      document.getElementById('condReasons').textContent = (cond.reasons || []).join(' • ');
+      const zb = document.getElementById('zoneBadge');
+      zb.textContent = z.status || 'UNKNOWN';
+      zb.className = z.status === 'PAUSED' ? 'badge err' : 'badge ok';
+      document.getElementById('zoneBanner').style.display = z.status === 'PAUSED' ? 'block' : 'none';
+      document.getElementById('zoneBanner').textContent = 'ZONE PAUSED — Bookings are blocked until resumed.';
+      document.getElementById('helplineLine').textContent = `Zone: ${z.code || 'IMPHAL_CORE'} • Updated: ${fmtTime(z.updatedAt)}`;
+
+      setMeter('ram', sys.ram?.usedPct, `${fmtBytes(sys.ram?.usedBytes)} / ${fmtBytes(sys.ram?.totalBytes)} (${sys.ram?.usedPct ?? 0}%)`);
+      setMeter('swap', sys.swap?.usedPct, `${fmtBytes(sys.swap?.usedBytes)} / ${fmtBytes(sys.swap?.totalBytes)} (${sys.swap?.usedPct ?? 0}%)`);
+      setMeter('disk', sys.disk?.usedPct, `${fmtBytes(sys.disk?.usedBytes)} / ${fmtBytes(sys.disk?.totalBytes)} (${sys.disk?.usedPct ?? 0}%)`);
+      document.getElementById('kpiLoad').textContent = `${(sys.loadAvg||[]).join('/')} (${sys.cpuCores||1}c)`;
+      document.getElementById('kpiUptime').textContent = `${fmtUptime(d.uptimeSec)} / #${sys.pid||'—'}`;
+      document.getElementById('kpiReq').textContent = `${d.traffic.total} (${d.traffic.errors4xx}/${d.traffic.errors5xx})`;
+      document.getElementById('kpiLat').textContent = `${cond.avgLatencyMs??0} / ${cond.lastLatencyMs??0} ms`;
+      document.getElementById('kpiDb').textContent = `${fmtBytes(sys.dbSizeBytes)} / ${fmtBytes(sys.walSizeBytes)}`;
+
+      if (c.liveClients) {
+        const lr = c.liveClients.byRole || {};
+        document.getElementById('cntLiveApps').textContent = String(c.liveClients.total);
+        document.getElementById('cntLiveAppsSub').textContent = `C:${lr.CUSTOMER||0} P:${lr.PROVIDER||0} A:${(lr.SUPER_ADMIN||0)+(lr.OPS_AGENT||0)} (${c.liveClients.ttlSec}s)`;
+        document.getElementById('cntUsers').textContent = String(c.users.total);
+        document.getElementById('cntUsersSub').textContent = `${c.users.customers} customers`;
+        document.getElementById('cntProviders').textContent = `${c.providers.online} / ${c.providers.total}`;
+        document.getElementById('cntProvidersSub').textContent = `${c.providers.onlineIdle} idle • ${c.providers.onlineBusy} busy • ${c.providers.offline} offline`;
+        document.getElementById('cntRides').textContent = `${c.rides.active} / ${c.rides.total}`;
+        document.getElementById('cntRidesSub').textContent = `${c.rides.inProgress} in-trip • ${c.rides.unassignedOffering} no-offer • ${c.rides.completed} done • ${c.rides.cancelled} cancel`;
+        document.getElementById('cntOffers').textContent = `${c.offers.pending} / ${c.offers.total}`;
+        document.getElementById('cntOffersSub').textContent = `${c.offers.accepted} accepted • ${c.offers.declined} declined • ${c.offers.expired} expired`;
+        document.getElementById('cntQuotes').textContent = `${c.quotes.live} / ${c.quotes.total}`;
+        document.getElementById('cntQuotesSub').textContent = `${c.quotes.consumed} booked • ${c.quotes.expired} expired`;
+        document.getElementById('cntZonesFlags').textContent = `${c.zones.active}/${c.zones.total} • ${c.flags.enabled}/${c.flags.total}`;
+        document.getElementById('cntLandmarks').textContent = `${c.landmarks} landmarks`;
+        document.getElementById('cntOps').dataset.inc = String(c.incidents.open);
+        document.getElementById('cntLogs').textContent = `${c.ledgerEntries} / ${c.auditLogs} / ${c.statusEvents}`;
+        document.getElementById('cntConsents').textContent = `${c.consents} DPDP consents`;
+        document.getElementById('roleChips').innerHTML = '<span class="muted">Users by role:</span> ' + Object.entries(c.users.byRole||{}).map(([k,v])=>`<span class="badge ok">${esc(k)}: ${v}</span>`).join('');
+        document.getElementById('rideChips').innerHTML = '<span class="muted">Rides by status:</span> ' + (Object.entries(c.rides.byStatus||{}).map(([k,v])=>`<span class="badge warn">${esc(k)}: ${v}</span>`).join('') || '<span class="muted">None</span>');
+      }
+
+      document.getElementById('flagsBox').innerHTML = Object.entries(d.featureFlags||{}).map(([k,v]) => `
+        <div class="flag-item"><div><strong>${esc(k)}</strong><br/><span class="badge ${v?'ok':'warn'}">${v?'ON':'OFF'}</span></div>
+        <button class="small ${v?'secondary':''}" onclick="toggleFlag('${esc(k)}', ${!v})">${v?'OFF':'ON'}</button></div>`).join('');
+
+      document.getElementById('reqBody').innerHTML = (d.traffic.recentRequests||[]).map(r => `
+        <tr><td>${fmtTime(r.ts)}</td><td><strong>${esc(r.method)}</strong></td><td><code>${esc(r.path)}</code></td>
+        <td><span class="badge ${r.status>=500?'err':r.status>=400?'warn':'ok'}">${esc(r.status)}</span></td><td>${esc(r.ms)} ms</td></tr>`).join('') || '<tr><td colspan="5" class="muted">No requests yet.</td></tr>';
+      document.getElementById('eventsBody').innerHTML = (d.events||[]).map(e => `
+        <tr><td>${fmtTime(e.ts)}</td><td><span class="badge ${e.level==='ERROR'?'err':e.level==='WARN'?'warn':'ok'}">${esc(e.level)}</span></td>
+        <td><code>${esc(e.kind)}</code></td><td>${esc(e.message)}</td></tr>`).join('') || '<tr><td colspan="4" class="muted">No events.</td></tr>';
+      document.getElementById('auditBody').innerHTML = (d.recentAudit||[]).map(a => `
+        <tr><td>${fmtTime(a.createdAt)}</td><td><strong>${esc(a.action)}</strong></td><td>${esc(a.actorRole||'—')}</td><td><code>${esc(a.resourceType)}</code></td></tr>`).join('') || '<tr><td colspan="4" class="muted">No audit events.</td></tr>';
+    }
+    function renderDispatch(d) {
+      state.idleDrivers = d.idleDrivers || [];
+      const opts = state.idleDrivers.map(p => `<option value="${esc(p.id)}">${esc(p.provider_code)} (${esc(p.vehicle_category)})</option>`).join('');
+      const un = d.unassigned || [], act = d.activeTrips || [];
+      document.getElementById('unassignedCount').textContent = `${un.length} unassigned • ${state.idleDrivers.length} idle drivers`;
+      document.getElementById('unassignedBody').innerHTML = un.map(r => `
+        <tr><td><code>${esc(r.bookingCode)}</code></td><td>${esc(r.source)}</td><td>${esc(r.pickupLabel)} → ${esc(r.dropLabel)}</td>
+        <td>${esc(r.vehicleCategory)}</td><td>${rs(r.finalFarePaise)}</td>
+        <td><select id="drv-${esc(r.id)}">${opts || '<option value="">No idle driver</option>'}</select>
+        <button class="small" onclick="manualAssign('${esc(r.id)}')">Assign</button>
+        <button class="small danger" onclick="opsCancel('${esc(r.id)}')">Cancel</button></td></tr>`).join('') || '<tr><td colspan="6" class="muted">No unassigned rides.</td></tr>';
+      document.getElementById('activeTripsCount').textContent = `${act.length} active`;
+      document.getElementById('activeTripsBody').innerHTML = act.map(r => `
+        <tr><td><code>${esc(r.bookingCode)}</code></td><td><span class="badge warn">${esc(r.status)}</span></td>
+        <td>${esc(r.pickupLabel)} → ${esc(r.dropLabel)}</td><td>${r.driver ? esc(r.driver.provider_code) : '—'}</td>
+        <td>${rs(r.finalFarePaise)}</td><td><button class="small danger" onclick="opsCancel('${esc(r.id)}')">Cancel</button></td></tr>`).join('') || '<tr><td colspan="6" class="muted">No active trips.</td></tr>';
+    }
+    function renderKyc(d) {
+      document.getElementById('kycBody').innerHTML = (d.providers||[]).map(p => `
+        <tr><td><code>${esc(p.provider_code)}</code></td><td>${esc(p.vehicle_category)}</td>
+        <td><span class="badge ${p.verification_status==='APPROVED'?'ok':'err'}">${esc(p.verification_status)}</span></td>
+        <td>${rs(p.cash_owed_paise)}</td>
+        <td><button class="small" onclick="provDecision('${esc(p.id)}','approve')">Approve</button>
+        <button class="small danger" onclick="provDecision('${esc(p.id)}','suspend')">Suspend</button></td></tr>`).join('') || '<tr><td colspan="5" class="muted">No providers.</td></tr>';
+    }
+    function renderDpdp(d) {
+      document.getElementById('dpdpBody').innerHTML = (d.requests||[]).map(r => `
+        <tr><td><strong>${esc(r.request_type)}</strong></td><td><span class="badge ${r.status==='RESOLVED'?'ok':'warn'}">${esc(r.status)}</span></td>
+        <td>${fmtTime(r.created_at)}</td>
+        <td>${r.status==='RESOLVED'?'Done':`<button class="small" onclick="resolveDpdp('${esc(r.id)}')">Resolve</button>`}</td></tr>`).join('') || '<tr><td colspan="4" class="muted">No DPDP requests.</td></tr>';
+    }
+    function renderLedger(d) {
+      const b = document.getElementById('ledgerStatus');
+      b.textContent = d.balanced ? `BALANCED • DR ${rs(d.debitTotalPaise)} = CR ${rs(d.creditTotalPaise)}` : 'UNBALANCED!';
+      b.className = d.balanced ? 'badge ok' : 'badge err';
+      document.getElementById('ledgerBody').innerHTML = (d.entries||[]).map(e => `
+        <tr><td><code>${esc(e.account_code)}</code></td><td><strong>${esc(e.direction)}</strong></td><td>${rs(e.amount_paise)}</td>
+        <td>${esc(e.entry_type)}</td><td>${esc(e.memo)}</td><td>${fmtTime(e.created_at)}</td></tr>`).join('') || '<tr><td colspan="6" class="muted">No ledger entries.</td></tr>';
+    }
+    async function setZone(st) { const r = await api('/api/v1/admin/zones/IMPHAL_CORE/status', { method:'PATCH', body: JSON.stringify({ status: st }) }); toast(r.status===200?`Zone ${st}`:r.data.error?.message, r.status!==200); refreshAll(); }
+    async function toggleFlag(k, en) { const r = await api(`/api/v1/admin/feature-flags/${encodeURIComponent(k)}`, { method:'PATCH', body: JSON.stringify({ enabled: en }) }); toast(r.status===200?`${k}: ${en?'ON':'OFF'}`:r.data.error?.message, r.status!==200); refreshAll(); }
+    async function manualAssign(rid) { const pid = document.getElementById(`drv-${rid}`)?.value; if (!pid) return toast('No idle driver selected', true); const r = await api(`/api/v1/admin/rides/${rid}/assign-manual`, { method:'POST', body: JSON.stringify({ providerId: pid, reason: 'Admin dispatch board' }) }); toast(r.status===200?'Assigned':r.data.error?.message, r.status!==200); refreshAll(); }
+    async function opsCancel(rid) { const r = await api(`/api/v1/admin/rides/${rid}/cancel`, { method:'POST', body: JSON.stringify({ reasonCode: 'OPS_CANCELLED' }) }); toast(r.status===200?'Cancelled':r.data.error?.message, r.status!==200); refreshAll(); }
+    async function provDecision(pid, act) { const r = await api(`/api/v1/admin/providers/${pid}/${act}`, { method:'POST', body: JSON.stringify({ reason: 'Admin console' }) }); toast(r.status===200?`Provider ${act}d`:r.data.error?.message, r.status!==200); refreshAll(); }
+    async function resolveDpdp(id) { const r = await api(`/api/v1/admin/data-requests/${id}/resolve`, { method:'POST', body: JSON.stringify({ note: 'Resolved via admin console' }) }); toast(r.status===200?'Resolved':r.data.error?.message, r.status!==200); refreshAll(); }
+    function toggleAuto() { state.autoOn=!state.autoOn; document.getElementById('autoBtn').textContent=state.autoOn?'Auto: ON (3s)':'Auto: OFF'; if (state.autoOn) state.timer=setInterval(refreshAll,3000); else { clearInterval(state.timer); state.timer=null; } }
+    (async function boot() {
+      const saved = localStorage.getItem('manipur_admin_token');
+      if (saved) {
+        state.adminToken = saved;
+        showAuth(false);
+        await refreshAll();
+        if (state.adminToken && state.autoOn) state.timer = setInterval(refreshAll, 3000);
+      } else {
+        showAuth(true);
+      }
+    })();
+  </script>
+</body>
+</html>

@@ -1,0 +1,81 @@
+"""
+Live-editable configuration for the Manipur Super-App server.
+EDIT ANY VALUE AND SAVE — the server hot-reloads immediately without restarting!
+"""
+
+import os
+
+APP_NAME = os.environ.get("APP_NAME", "Manipur Super-App")
+APP_VERSION = os.environ.get("APP_VERSION", "0.1.0")
+HELPLINE_PHONE = os.environ.get("HELPLINE_PHONE", "")
+OTP_TTL_SECONDS = int(os.environ.get("OTP_TTL_SECONDS", "300"))
+DEV_ALLOW_SELF_ROLE_ASSIGN = os.environ.get("DEV_ALLOW_SELF_ROLE_ASSIGN", "0") == "1"
+BOOTSTRAP_ADMIN_PHONE = os.environ.get("BOOTSTRAP_ADMIN_PHONE", "").strip()
+JWT_SECRET = os.environ.get("JWT_SECRET", "change-me-in-production")
+PAYMENT_WEBHOOK_SECRET = os.environ.get("PAYMENT_WEBHOOK_SECRET", "change-me-in-production")
+PAYMENT_GATEWAY = os.environ.get("PAYMENT_GATEWAY", "UNCONFIGURED")
+
+# Regulatory & commercial rules (verified late-2026 baseline)
+# Edit these to live-test quote / ledger math instantly!
+COMMISSION_BPS = 1500          # 15.00% (MVAG 2025 max ceiling on own-vehicle is 2000 = 20%)
+GST_9_5_BPS = 500              # 5.00% Section 9(5) deemed-supplier GST (no ITC)
+MIN_MULTIPLIER = 0.50          # MVAG 2025 floor
+MAX_MULTIPLIER = 2.00          # MVAG 2025 ceiling
+CANCEL_FEE_BPS = 1000          # 10% symmetric cap
+CANCEL_FEE_CAP_PAISE = 10000   # Max ₹100
+MAX_CASH_OWED_PAISE = 100000   # Auto-pause cash offers at ₹1,000 owed
+QUOTE_TTL_SECONDS = 300        # 5 minutes
+OFFER_TTL_SECONDS = 30         # 30 seconds
+
+# Default vehicle fare rules (integer paise — ₹1.00 = 100 paise)
+VEHICLE_RATES = {
+    "AUTO": {
+        "label": "Auto-Rickshaw",
+        "label_mni": "ꯑꯣꯇꯣ-ꯔꯤꯛꯁꯥ",
+        "base_paise": 3500,     # ₹35 base (first 1.5 km)
+        "base_dist_m": 1500,
+        "per_km_paise": 1400,   # ₹14 / km
+        "min_paise": 3500,
+    },
+    "E_RICKSHAW": {
+        "label": "E-Rickshaw",
+        "label_mni": "ꯏ-ꯔꯤꯛꯁꯥ",
+        "base_paise": 2500,     # ₹25 base
+        "base_dist_m": 1500,
+        "per_km_paise": 1100,   # ₹11 / km
+        "min_paise": 2500,
+    },
+    "HATCHBACK": {
+        "label": "Hatchback Cab",
+        "label_mni": "ꯍꯦꯆꯕꯦꯛ ꯀꯦꯕ",
+        "base_paise": 6000,     # ₹60 base
+        "base_dist_m": 2000,
+        "per_km_paise": 1800,   # ₹18 / km
+        "min_paise": 6000,
+    },
+    "SEDAN": {
+        "label": "Sedan Cab",
+        "label_mni": "ꯁꯦꯗꯥꯟ ꯀꯦꯕ",
+        "base_paise": 8000,     # ₹80 base
+        "base_dist_m": 2000,
+        "per_km_paise": 2200,   # ₹22 / km
+        "min_paise": 8000,
+    },
+    "BIKE": {
+        "label": "Bike Taxi",
+        "label_mni": "ꯕꯥꯏꯛ ꯇꯦꯛꯁꯤ",
+        "base_paise": 2000,     # ₹20 base (gated by bike_taxi_enabled flag!)
+        "base_dist_m": 1500,
+        "per_km_paise": 900,    # ₹9 / km
+        "min_paise": 2000,
+    },
+}
+
+DEFAULT_FEATURE_FLAGS = {
+    "ride_enabled": True,
+    "food_enabled": False,
+    "parcel_enabled": False,
+    "bike_taxi_enabled": False,
+    "sos_enabled": False,
+    "upi_online_enabled": False,
+}

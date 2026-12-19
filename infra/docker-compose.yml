@@ -1,0 +1,58 @@
+# Production-target local infrastructure (requires Docker Engine + Docker Compose v2)
+# Run from /home/jpan/manipur: docker compose -f infra/docker-compose.yml up -d
+# Note: For zero-install testing right now on this PC, use: ./scripts/dev.sh
+
+services:
+  postgres:
+    image: postgis/postgis:16-3.4
+    container_name: manipur-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: manipur_superapp
+      POSTGRES_USER: manipur
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-dev_local_change_me}
+      TZ: UTC
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./db/001_init_schema.sql:/docker-entrypoint-initdb.d/001_init_schema.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U manipur -d manipur_superapp"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    container_name: manipur-redis
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  minio:
+    image: minio/minio:latest
+    container_name: manipur-minio
+    restart: unless-stopped
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-minioadmin_change_me}
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - minio_data:/data
+
+volumes:
+  postgres_data:
+  redis_data:
+  minio_data:

@@ -1,0 +1,26 @@
+# Local databases & runtime files
+dev-server/data/*.db
+dev-server/data/*.db-wal
+dev-server/data/*.db-shm
+*.log
+*.fifo
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+
+# Flutter / Dart / Android / Linux builds
+**/.dart_tool/
+**/build/
+**/.flutter-plugins*
+**/.packages
+**/android/.gradle/
+**/android/local.properties
+**/linux/flutter/ephemeral/
+**/.idea/
+**/*.iml
+
+# OS / WSL artifacts
+*:Zone.Identifier
+.DS_Store
