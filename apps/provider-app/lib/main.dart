@@ -357,7 +357,16 @@ class _ManipurProviderAppState extends State<ManipurProviderApp> {
       home: Scaffold(
         appBar: _authenticated && !_needsRegistration
             ? AppBar(
-                title: Text(s.driverAppTitle),
+                title: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    ManipurTheme.brandLogo(size: 32, padding: 2, shadow: false),
+                    const SizedBox(width: 10),
+                    Flexible(
+                      child: Text(s.driverAppTitle, overflow: TextOverflow.ellipsis),
+                    ),
+                  ],
+                ),
                 flexibleSpace: ManipurTheme.gradientAppBarBackground(),
                 actions: [
                   IconButton(icon: const Icon(Icons.my_location_rounded), onPressed: _sendLocationPing, tooltip: 'Update GPS'),
@@ -425,16 +434,7 @@ class _ManipurProviderAppState extends State<ManipurProviderApp> {
                                         ],
                                       ),
                                       const SizedBox(height: 8),
-                                      Container(
-                                        width: 72,
-                                        height: 72,
-                                        decoration: BoxDecoration(
-                                          color: Colors.white.withValues(alpha: 0.18),
-                                          shape: BoxShape.circle,
-                                          border: Border.all(color: Colors.white.withValues(alpha: 0.35), width: 1.5),
-                                        ),
-                                        child: const Icon(Icons.local_taxi_rounded, size: 38, color: Colors.white),
-                                      ),
+                                      ManipurTheme.brandLogo(size: 84, padding: 5),
                                       const SizedBox(height: 14),
                                       Text(s.driverAppTitle,
                                           style: const TextStyle(color: Colors.white, fontSize: 24, fontWeight: FontWeight.w800)),

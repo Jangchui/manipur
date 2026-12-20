@@ -1,9 +1,80 @@
+import 'dart:async';
+import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:flutter_map/flutter_map.dart';
 import 'package:latlong2/latlong.dart';
 
 import '../models.dart';
 import '../theme.dart';
+
+/// Shared styling for available nearby vehicle markers across map widgets.
+IconData nearbyVehicleIcon(String category) {
+  switch (category) {
+    case 'AUTO':
+      return Icons.electric_rickshaw_rounded;
+    case 'E_RICKSHAW':
+      return Icons.eco_rounded;
+    case 'BIKE':
+      return Icons.two_wheeler_rounded;
+    default:
+      return Icons.directions_car_rounded;
+  }
+}
+
+Color nearbyVehicleColor(String category) {
+  switch (category) {
+    case 'AUTO':
+      return const Color(0xFFD97706); // Warm amber-gold
+    case 'E_RICKSHAW':
+      return const Color(0xFF0D9488); // Crisp teal
+    case 'BIKE':
+      return const Color(0xFF7C3AED); // Indigo-violet
+    default:
+      return const Color(0xFF1E3A8A); // Deep navy
+  }
+}
+
+/// Reusable crisp circular marker badge for an available nearby vehicle.
+class NearbyVehicleMarkerBadge extends StatelessWidget {
+  final NearbyVehicleModel vehicle;
+  final VoidCallback? onTap;
+
+  const NearbyVehicleMarkerBadge({
+    super.key,
+    required this.vehicle,
+    this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final color = nearbyVehicleColor(vehicle.vehicleCategory);
+    final km = (vehicle.distanceM / 1000).toStringAsFixed(1);
+    return GestureDetector(
+      onTap: onTap,
+      child: Tooltip(
+        message: '${vehicle.shortLabel} • $km km • ~${vehicle.etaMin} min',
+        child: Container(
+          width: 34,
+          height: 34,
+          decoration: BoxDecoration(
+            color: Colors.white,
+            shape: BoxShape.circle,
+            border: Border.all(color: color, width: 2.2),
+            boxShadow: [
+              BoxShadow(color: color.withValues(alpha: 0.30), blurRadius: 8, offset: const Offset(0, 2)),
+              const BoxShadow(color: Color(0x1F0F172A), blurRadius: 3),
+            ],
+          ),
+          child: Icon(
+            nearbyVehicleIcon(vehicle.vehicleCategory),
+            color: color,
+            size: 18,
+          ),
+        ),
+      ),
+    );
+  }
+}
 
 /// Dynamic interactive OpenStreetMap card embedded on Customer & Provider home screens.
 /// Supports tapping anywhere on the map or tapping landmark dots to place/move
@@ -17,6 +88,8 @@ class LiveMapCard extends StatefulWidget {
   final double? driverLat;
   final double? driverLng;
   final List<LandmarkModel> landmarks;
+  final List<NearbyVehicleModel> nearbyVehicles;
+  final void Function(NearbyVehicleModel vehicle)? onVehicleTap;
   final String? badgeText;
   final String? actionLabel;
   final VoidCallback? onActionTap;
@@ -26,6 +99,11 @@ class LiveMapCard extends StatefulWidget {
   final void Function(String mode)? onPinModeChanged;
   final bool showModeSwitcher;
   final String userAgentPackageName;
+  final bool? centerPinMode;
+  final void Function(double lat, double lng)? onCenterLocationChanged;
+  final int? focusVersion;
+  final double? focusLat;
+  final double? focusLng;
 
   const LiveMapCard({
     super.key,
@@ -37,6 +115,8 @@ class LiveMapCard extends StatefulWidget {
     this.driverLat,
     this.driverLng,
     this.landmarks = const [],
+    this.nearbyVehicles = const [],
+    this.onVehicleTap,
     this.badgeText,
     this.actionLabel,
     this.onActionTap,
@@ -46,6 +126,11 @@ class LiveMapCard extends StatefulWidget {
     this.onPinModeChanged,
     this.showModeSwitcher = false,
     this.userAgentPackageName = 'com.manipur.superapp',
+    this.centerPinMode,
+    this.onCenterLocationChanged,
+    this.focusVersion,
+    this.focusLat,
+    this.focusLng,
   });
 
   @override
@@ -55,6 +140,12 @@ class LiveMapCard extends StatefulWidget {
 class _LiveMapCardState extends State<LiveMapCard> {
   final _mapCtrl = MapController();
   double _zoom = 13.5;
+  bool _isDraggingMap = false;
+  Timer? _centerDebounce;
+  LatLng? _lastCenter;
+  List<Marker>? _cachedLandmarkMarkers;
+  List<LandmarkModel>? _cachedLandmarksRef;
+  bool? _cachedUseCenterPin;
 
   LatLng _computeCenter() {
     final pts = _allPoints();
@@ -97,9 +188,50 @@ class _LiveMapCardState extends State<LiveMapCard> {
   }
 
   @override
+  void didUpdateWidget(covariant LiveMapCard oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final nextVersion = widget.focusVersion;
+    if (nextVersion != null &&
+        nextVersion > 0 &&
+        nextVersion != oldWidget.focusVersion &&
+        widget.focusLat != null &&
+        widget.focusLng != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        try {
+          _zoom = 15.5;
+          _mapCtrl.move(LatLng(widget.focusLat!, widget.focusLng!), _zoom);
+        } catch (_) {}
+      });
+    }
+  }
+
+  @override
   void dispose() {
+    _centerDebounce?.cancel();
     _mapCtrl.dispose();
     super.dispose();
+  }
+
+  void _onMapPositionChanged(MapCamera cam, bool hasGesture) {
+    _zoom = cam.zoom;
+    _lastCenter = cam.center;
+    final useCenterPin = widget.centerPinMode == true;
+    final callback = widget.onCenterLocationChanged;
+    if (!useCenterPin || callback == null || !hasGesture) return;
+
+    if (!_isDraggingMap) {
+      setState(() => _isDraggingMap = true);
+    }
+    _centerDebounce?.cancel();
+    _centerDebounce = Timer(const Duration(milliseconds: 420), () {
+      if (!mounted) return;
+      final settled = _lastCenter;
+      setState(() => _isDraggingMap = false);
+      if (settled != null) {
+        callback(settled.latitude, settled.longitude);
+      }
+    });
   }
 
   @override
@@ -114,36 +246,93 @@ class _LiveMapCardState extends State<LiveMapCard> {
         ? LatLng(widget.driverLat!, widget.driverLng!)
         : null;
 
-    final markers = <Marker>[
-      ...widget.landmarks.map(
-        (lm) => Marker(
-          point: LatLng(lm.lat, lm.lng),
-          width: 22,
-          height: 22,
-          child: GestureDetector(
-            onTap: widget.onLandmarkTap != null ? () => widget.onLandmarkTap!(lm) : null,
-            child: Tooltip(
-              message: lm.primaryName,
-              child: Center(
-                child: Container(
-                  width: 12,
-                  height: 12,
-                  decoration: BoxDecoration(
-                    color: Colors.white,
-                    shape: BoxShape.circle,
-                    border: Border.all(
-                      color: ManipurTheme.primaryBlue.withValues(alpha: 0.7),
-                      width: 2,
-                    ),
-                    boxShadow: const [BoxShadow(color: Color(0x22000000), blurRadius: 3)],
-                  ),
-                ),
+    // Separate overlapping nearby vehicle badges (e.g. when a driver is parked at the
+    // exact same landmark coordinate as Pickup) so icons stay individually visible.
+    bool isNear(LatLng a, LatLng b) =>
+        (a.latitude - b.latitude).abs() < 0.00025 &&
+        (a.longitude - b.longitude).abs() < 0.00025;
+
+    final occupiedPts = <LatLng>[
+      if (pickupPt != null) pickupPt,
+      if (dropPt != null) dropPt,
+      if (driverPt != null) driverPt,
+    ];
+    final nearbyMarkers = <Marker>[];
+    for (final v in widget.nearbyVehicles) {
+      final pt = LatLng(v.lat, v.lng);
+      final overlapCount = occupiedPts.where((o) => isNear(o, pt)).length;
+      occupiedPts.add(pt);
+      Offset offset = Offset.zero;
+      if (overlapCount > 0) {
+        final angle = ((overlapCount - 1) * (math.pi / 3)) - (math.pi / 6);
+        offset = Offset(math.cos(angle) * 34, math.sin(angle) * 34);
+      }
+      final boxSize = overlapCount > 0 ? 108.0 : 38.0;
+      nearbyMarkers.add(
+        Marker(
+          key: ValueKey('nearby_${v.id}_${v.lat}_${v.lng}'),
+          point: pt,
+          width: boxSize,
+          height: boxSize,
+          child: Transform.translate(
+            offset: offset,
+            child: Center(
+              child: NearbyVehicleMarkerBadge(
+                vehicle: v,
+                onTap: widget.onVehicleTap != null ? () => widget.onVehicleTap!(v) : null,
               ),
             ),
           ),
         ),
-      ),
-      if (pickupPt != null)
+      );
+    }
+
+    final useCenterPin = widget.centerPinMode == true;
+    if (_cachedLandmarkMarkers == null ||
+        !identical(_cachedLandmarksRef, widget.landmarks) ||
+        _cachedUseCenterPin != useCenterPin) {
+      _cachedLandmarksRef = widget.landmarks;
+      _cachedUseCenterPin = useCenterPin;
+      final dot = Center(
+        child: Container(
+          width: 8,
+          height: 8,
+          decoration: BoxDecoration(
+            color: Colors.white.withValues(alpha: 0.9),
+            shape: BoxShape.circle,
+            border: Border.all(
+              color: ManipurTheme.primaryBlue.withValues(alpha: 0.65),
+              width: 1.6,
+            ),
+          ),
+        ),
+      );
+      _cachedLandmarkMarkers = widget.landmarks
+          .map(
+            (lm) => Marker(
+              point: LatLng(lm.lat, lm.lng),
+              width: 16,
+              height: 16,
+              child: (!useCenterPin && widget.onLandmarkTap != null)
+                  ? GestureDetector(
+                      onTap: () => widget.onLandmarkTap!(lm),
+                      child: dot,
+                    )
+                  : dot,
+            ),
+          )
+          .toList(growable: false);
+    }
+
+    final showStaticPickup =
+        pickupPt != null && !(useCenterPin && widget.activePinMode == 'pickup');
+    final showStaticDrop =
+        dropPt != null && !(useCenterPin && widget.activePinMode == 'drop');
+
+    final markers = <Marker>[
+      ..._cachedLandmarkMarkers!,
+      ...nearbyMarkers,
+      if (showStaticPickup)
         Marker(
           key: ValueKey('pickup_${pickupPt.latitude}_${pickupPt.longitude}'),
           point: pickupPt,
@@ -155,7 +344,7 @@ class _LiveMapCardState extends State<LiveMapCard> {
             active: widget.activePinMode == 'pickup',
           ),
         ),
-      if (dropPt != null)
+      if (showStaticDrop)
         Marker(
           key: ValueKey('drop_${dropPt.latitude}_${dropPt.longitude}'),
           point: dropPt,
@@ -194,14 +383,31 @@ class _LiveMapCardState extends State<LiveMapCard> {
         ),
     ];
 
-    final isInteractive = widget.onMapTap != null;
-    final hintText = widget.activePinMode == 'pickup'
-        ? 'Tap map to move Pickup'
-        : widget.activePinMode == 'drop'
-            ? 'Tap map to move Drop'
-            : widget.activePinMode == 'driver'
-                ? 'Tap map to move GPS'
-                : widget.badgeText;
+    final isInteractive = useCenterPin
+        ? widget.onCenterLocationChanged != null
+        : widget.onMapTap != null;
+    final hintText = useCenterPin
+        ? (_isDraggingMap
+            ? (widget.activePinMode == 'drop'
+                ? 'Release to set Drop'
+                : 'Release to set Pickup')
+            : (widget.activePinMode == 'drop'
+                ? 'Move map to set Drop'
+                : 'Move map to set Pickup'))
+        : widget.activePinMode == 'pickup'
+            ? 'Tap map to move Pickup'
+            : widget.activePinMode == 'drop'
+                ? 'Tap map to move Drop'
+                : widget.activePinMode == 'driver'
+                    ? 'Tap map to move GPS'
+                    : widget.badgeText;
+
+    final centerPinColor = widget.activePinMode == 'drop'
+        ? ManipurTheme.primaryBlue
+        : const Color(0xFF16A34A);
+    final centerPinIcon = widget.activePinMode == 'drop'
+        ? Icons.flag_rounded
+        : Icons.person_pin_circle_rounded;
 
     return Container(
       height: widget.height,
@@ -221,8 +427,8 @@ class _LiveMapCardState extends State<LiveMapCard> {
               initialZoom: _zoom,
               minZoom: 10,
               maxZoom: 19,
-              onPositionChanged: (cam, _) => _zoom = cam.zoom,
-              onTap: isInteractive
+              onPositionChanged: _onMapPositionChanged,
+              onTap: (!useCenterPin && widget.onMapTap != null)
                   ? (_, latLng) => widget.onMapTap!(latLng.latitude, latLng.longitude)
                   : null,
             ),
@@ -235,6 +441,55 @@ class _LiveMapCardState extends State<LiveMapCard> {
               MarkerLayer(markers: markers),
             ],
           ),
+
+          // Fixed Uber / Rapido style center pin (lifts while dragging, lands on stop)
+          if (useCenterPin && widget.onCenterLocationChanged != null)
+            IgnorePointer(
+              child: Center(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    AnimatedContainer(
+                      duration: const Duration(milliseconds: 140),
+                      transform: Matrix4.translationValues(0, _isDraggingMap ? -12 : 0, 0),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Container(
+                            width: 36,
+                            height: 36,
+                            decoration: BoxDecoration(
+                              color: centerPinColor,
+                              shape: BoxShape.circle,
+                              border: Border.all(color: Colors.white, width: 2.5),
+                              boxShadow: [
+                                BoxShadow(
+                                  color: centerPinColor.withValues(alpha: 0.45),
+                                  blurRadius: _isDraggingMap ? 14 : 8,
+                                  offset: const Offset(0, 4),
+                                ),
+                              ],
+                            ),
+                            child: Icon(centerPinIcon, color: Colors.white, size: 20),
+                          ),
+                          Container(width: 3, height: 12, color: centerPinColor),
+                        ],
+                      ),
+                    ),
+                    AnimatedContainer(
+                      duration: const Duration(milliseconds: 140),
+                      width: _isDraggingMap ? 14 : 8,
+                      height: _isDraggingMap ? 6 : 4,
+                      decoration: BoxDecoration(
+                        color: Colors.black.withValues(alpha: _isDraggingMap ? 0.18 : 0.35),
+                        borderRadius: BorderRadius.circular(999),
+                      ),
+                    ),
+                    const SizedBox(height: 48),
+                  ],
+                ),
+              ),
+            ),
 
           // Top-left Mode Switcher (Pickup | Drop) OR status pill
           if (widget.showModeSwitcher && widget.onPinModeChanged != null)

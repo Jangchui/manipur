@@ -352,7 +352,7 @@ def verify_password(password: str, stored: str | None) -> bool:
     return hmac.compare_digest(computed, expected)
 
 
-MIGRATION_VERSION = 5
+MIGRATION_VERSION = 7
 _MIGRATED_DBS: dict[str, int] = {}
 
 
@@ -487,6 +487,22 @@ def ensure_migrations(conn: sqlite3.Connection) -> None:
     add_col_if_missing("users", "username", "TEXT")
     add_col_if_missing("users", "password_hash", "TEXT")
     conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username ON users(username) WHERE username IS NOT NULL")
+    conn.execute("""
+      CREATE TABLE IF NOT EXISTS geo_cache (
+        cache_key TEXT PRIMARY KEY,
+        kind TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      )
+    """)
+    if conn.execute("SELECT 1 FROM service_zones WHERE code='IMPHAL_CORE'").fetchone():
+        for lm in IMPHAL_LANDMARKS:
+            conn.execute(
+                """INSERT OR IGNORE INTO landmarks
+                   (id, zone_code, locality, primary_name, name_mni, alt_spellings, pickup_tip, lat, lng, category)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (lm[0], lm[1], lm[2], lm[3], lm[4], json.dumps(lm[5]), lm[6], lm[7], lm[8], lm[9]),
+            )
     ensure_default_credentials(conn)
     _MIGRATED_DBS[key] = MIGRATION_VERSION
 
@@ -509,6 +525,63 @@ IMPHAL_LANDMARKS = [
     ("lm-urum", "IMPHAL_CORE", "Uripok", "Uripok Canteen Corner", "ꯎꯔꯤꯄꯣꯛ", ["uripok", "canteen"], "Uripok road main crossing", 24.8102, 93.9265, "LOCALITY"),
     ("lm-checkon", "IMPHAL_CORE", "Checkon", "Checkon Crossing", "ꯆꯦꯀꯣꯟ", ["checkon", "wangkei"], "Opposite bank ATM lane", 24.8058, 93.9532, "JUNCTION"),
     ("lm-malom", "IMPHAL_CORE", "Malom", "Malom Bazar", "ꯃꯥꯂꯣꯝ", ["malom", "tiddim"], "Highway fuel station side", 24.7495, 93.8994, "MARKET"),
+    ("lm-bt-park", "IMPHAL_CORE", "BT Road", "Bir Tikendrajit Park", "ꯕꯤꯔ ꯇꯤꯀꯦꯟꯗ꯭ꯔꯖꯤꯠ ꯄꯥꯔ꯭ꯛ", ["bt park", "tikendrajit", "park", "bt road"], "Main west gate footpath", 24.8054, 93.9383, "LANDMARK"),
+    ("lm-govindajee", "IMPHAL_CORE", "Palace Compound", "Shree Govindajee Temple", "ꯁ꯭ꯔꯤ ꯒꯣꯕꯤꯟꯗꯖꯤ ꯂꯥꯏꯁꯪ", ["govindajee", "temple", "palace compound"], "East parking gate", 24.8052, 93.9502, "LANDMARK"),
+    ("lm-sanakonung", "IMPHAL_CORE", "Palace Compound", "Sana Konung", "ꯁꯅꯥ ꯀꯣꯅꯨꯡ", ["sanakonung", "royal palace", "palace"], "Outside main palace arch", 24.8059, 93.9516, "LANDMARK"),
+    ("lm-palace-gate", "IMPHAL_CORE", "Palace Gate", "Palace Gate / Konung Mamang", "ꯀꯣꯅꯨꯡ ꯃꯃꯥꯡ", ["palace gate", "konung mamang", "androp"], "Traffic island north corner", 24.8051, 93.9478, "JUNCTION"),
+    ("lm-museum", "IMPHAL_CORE", "Kangla", "Manipur State Museum", "ꯃꯅꯤꯄꯨꯔ ꯁ꯭ꯇꯦꯠ ꯃ꯭ꯌꯨꯖꯤꯌꯝ", ["museum", "state museum", "kangla road"], "Main gate near Polo Ground", 24.8065, 93.9388, "LANDMARK"),
+    ("lm-classic-grande", "IMPHAL_CORE", "Chingmeirong", "Classic Grande Hotel", "ꯀ꯭ꯂꯥꯁꯤꯛ ꯒ꯭ꯔꯥꯟꯗ", ["classic grande", "hotel", "chingmeirong"], "Main lobby porch entrance", 24.8235, 93.9461, "HOTEL"),
+    ("lm-shija", "IMPHAL_CORE", "Langol", "Shija Hospitals & Research Institute", "ꯁꯤꯖꯥ ꯍꯣꯁ꯭ꯄꯤꯇꯥꯜ", ["shija", "hospital", "langol"], "Main reception drop bay", 24.8328, 93.9145, "HOSPITAL"),
+    ("lm-sky-hospital", "IMPHAL_CORE", "Lamphelpat", "Sky Hospital & Research Centre", "ꯁ꯭ꯀꯥꯏ ꯍꯣꯁ꯭ꯄꯤꯇꯥꯜ", ["sky hospital", "rims road", "cardiac"], "RIMS road entrance gate", 24.8152, 93.9248, "HOSPITAL"),
+    ("lm-lamphel-dc", "IMPHAL_CORE", "Lamphelpat", "DC Office / Lamphelpat Complex", "ꯂꯝꯐꯦꯜꯄꯥꯠ ꯗꯤ.ꯁꯤ. ꯑꯣꯐꯤꯁ", ["dc office", "lamphel", "lamphelpat", "supermarket"], "Lamphel Supermarket turning", 24.8246, 93.9168, "GOVT"),
+    ("lm-high-court", "IMPHAL_CORE", "Mantripukhri", "High Court of Manipur", "ꯃꯅꯤꯄꯨꯔ ꯍꯥꯏ ꯀꯣꯔ꯭ꯇ", ["high court", "court", "mantripukhri"], "Visitor parking gate", 24.8415, 93.9419, "GOVT"),
+    ("lm-mantripukhri", "IMPHAL_CORE", "Mantripukhri", "Mantripukhri Bazar", "ꯃꯟꯇ꯭ꯔꯤꯄꯨꯈ꯭ꯔꯤ", ["mantripukhri", "lamlongei", "nh2"], "Main highway bus stop", 24.8386, 93.9438, "MARKET"),
+    ("lm-koirengei", "IMPHAL_CORE", "Koirengei", "Koirengei Bazar", "ꯀꯣꯏꯔꯦꯡꯒꯩ", ["koirengei", "airfield", "dimapur road"], "Near traffic circle east side", 24.8645, 93.9370, "MARKET"),
+    ("lm-chingmeirong", "IMPHAL_CORE", "Chingmeirong", "Chingmeirong Mamang Leikai", "ꯆꯤꯡꯃꯩꯔꯣꯡ", ["chingmeirong", "mamang leikai"], "Corner crossing near bakery", 24.8219, 93.9434, "LOCALITY"),
+    ("lm-khurai", "IMPHAL_CORE", "Khurai", "Khurai Lamlong Bazar", "ꯈꯨꯔꯥꯏ ꯂꯝꯂꯣꯡ", ["khurai", "lamlong", "ukhrul road"], "Lamlong bridge approach", 24.8201, 93.9570, "MARKET"),
+    ("lm-kongba", "IMPHAL_CORE", "Kongba", "Kongba Bazar", "ꯀꯣꯡꯕꯥ", ["kongba", "kongba bazar"], "Near main market gate", 24.7989, 93.9631, "MARKET"),
+    ("lm-wangkei", "IMPHAL_CORE", "Wangkhei", "Wangkhei Bazar", "ꯋꯥꯡꯈꯩ", ["wangkhei", "ayangleima"], "Wangkhei crossing main road", 24.7991, 93.9512, "MARKET"),
+    ("lm-bamon-leikai", "IMPHAL_CORE", "Bamon Leikai", "Bamon Leikai", "ꯕꯥꯃꯣꯟ ꯂꯩꯀꯥꯏ", ["bamon leikai", "imphal east"], "Main road turning", 24.8012, 93.9479, "LOCALITY"),
+    ("lm-moirangkhom", "IMPHAL_CORE", "Moirangkhom", "Moirangkhom Crossing", "ꯃꯣꯏꯔꯥꯡꯈꯣꯝ", ["moirangkhom", "indo burma"], "Beside bus stop shelter", 24.7947, 93.9403, "JUNCTION"),
+    ("lm-pishum", "IMPHAL_CORE", "Pishumthong", "Pishumthong Bazar", "ꯄꯤꯁꯨꯝꯊꯣꯡ", ["pishum", "pishumthong"], "Near bridge junction", 24.7875, 93.9349, "MARKET"),
+    ("lm-heirangoithong", "IMPHAL_CORE", "Heirangoithong", "Heirangoithong Crossing", "ꯍꯩꯔꯥꯡꯒꯣꯏꯊꯣꯡ", ["heirangoithong", "mayai lambi"], "Mayai Lambi turning", 24.7777, 93.9344, "JUNCTION"),
+    ("lm-kakwa", "IMPHAL_CORE", "Kakwa", "Kakwa Bazar", "ꯀꯥꯀ꯭ꯋꯥ", ["kakwa", "kakwa bazar"], "Main highway side bay", 24.7730, 93.9415, "MARKET"),
+    ("lm-lilong", "IMPHAL_CORE", "Lilong", "Lilong Bazar", "ꯂꯤꯂꯣꯡ", ["lilong", "lilong bridge"], "North side of Lilong bridge", 24.7219, 93.9415, "MARKET"),
+    ("lm-thoubal", "IMPHAL_CORE", "Thoubal", "Thoubal Bazar", "ꯊꯧꯕꯥꯜ", ["thoubal", "thoubal bazar"], "Main highway bus stand", 24.6392, 94.0005, "MARKET"),
+    ("lm-langthabal", "IMPHAL_CORE", "Canchipur", "Langthabal / MU South Gate", "ꯂꯥꯡꯊꯕꯥꯜ", ["langthabal", "mu south", "canchipur"], "South campus entrance road", 24.7491, 93.9245, "SCHOOL"),
+    ("lm-patsoi", "IMPHAL_CORE", "Patsoi", "Patsoi Bazar", "ꯄꯥꯠꯁꯣꯏ", ["patsoi", "nh37", "jiribam road"], "Highway market crossing", 24.8129, 93.8935, "MARKET"),
+    ("lm-langjing", "IMPHAL_CORE", "Langjing", "Langjing Achouba", "ꯂꯥꯡꯖꯤꯡ", ["langjing", "achouba"], "Main road turning", 24.8075, 93.9061, "LOCALITY"),
+    ("lm-naoremthong", "IMPHAL_CORE", "Naoremthong", "Naoremthong Bazar", "ꯅꯥꯎꯔꯦꯝꯊꯣꯡ", ["naoremthong", "takhellambam"], "Near pharmacy corner", 24.8105, 93.9144, "MARKET"),
+    ("lm-tera", "IMPHAL_CORE", "Tera", "Tera Bazar", "ꯇꯦꯔꯥ", ["tera", "tera bazar", "keishamthong"], "Tera crossing main corner", 24.8027, 93.9154, "MARKET"),
+    ("lm-ghari", "IMPHAL_CORE", "Ghari", "Ghari Bazar", "ꯘꯔꯤ", ["ghari", "tiddim road", "airport"], "Airport road junction", 24.7755, 93.9090, "MARKET"),
+    ("lm-sangaiprou", "IMPHAL_CORE", "Sangaiprou", "Sangaiprou / Airport Road", "ꯁꯪꯒꯥꯏꯄ꯭ꯔꯧ", ["sangaiprou", "airport road", "tiddim"], "Near petrol station", 24.7808, 93.9163, "JUNCTION"),
+    ("lm-nambol", "IMPHAL_CORE", "Nambol", "Nambol Bazar", "ꯅꯥꯝꯕꯣꯜ", ["nambol", "bishnupur road"], "Main town bus bay", 24.7069, 93.8414, "MARKET"),
+    ("lm-bishnupur", "IMPHAL_CORE", "Bishnupur", "Bishnupur Bazar", "ꯕꯤꯁ꯭ꯅꯨꯄꯨꯔ", ["bishnupur", "bpr"], "Town square crossing", 24.6079, 93.7785, "MARKET"),
+    ("lm-moirang", "IMPHAL_CORE", "Moirang", "Moirang / Loktak Lake", "ꯃꯣꯏꯔꯥꯡ / ꯂꯣꯛꯇꯥꯛ", ["moirang", "loktak", "lake", "ina"], "INA memorial gate side", 24.4963, 93.7764, "LANDMARK"),
+    ("lm-kakching", "IMPHAL_CORE", "Kakching", "Kakching Bazar", "ꯀꯥꯛꯆꯤꯡ", ["kakching", "kakching bazar"], "Main town stand", 24.4981, 93.9806, "MARKET"),
+    ("lm-lamsang", "IMPHAL_CORE", "Lamsang", "Lamsang Bazar", "ꯂꯝꯁꯥꯡ", ["lamsang", "lamsang bazar"], "Market gate main road", 24.8531, 93.8780, "MARKET"),
+    ("lm-nit-manipur", "IMPHAL_CORE", "Langol", "NIT Manipur Campus", "ꯑꯦꯟ.ꯑꯥꯏ.ꯇꯤ. ꯃꯅꯤꯄꯨꯔ", ["nit", "nit manipur", "langol", "college"], "Main academic gate", 24.8323, 93.9195, "SCHOOL"),
+    ("lm-isbt-khuman", "IMPHAL_CORE", "Khuman Lampak", "ISBT Bus Terminus", "ꯑꯥꯏ.ꯑꯦꯁ.ꯕꯤ.ꯇꯤ.", ["isbt", "bus stand", "terminus", "khuman"], "Main departure bay gate", 24.8231, 93.9508, "TRANSIT"),
+    ("lm-nagaram", "IMPHAL_CORE", "Nagaram", "Nagaram / Deulahland", "ꯅꯥꯒꯥꯔꯥꯝ", ["nagaram", "deulahland", "north aoc"], "Main junction near North AOC", 24.8178, 93.9412, "LOCALITY"),
+    ("lm-thangmeiband", "IMPHAL_CORE", "Thangmeiband", "Thangmeiband Hijam Dewan Leikai", "ꯊꯥꯡꯃꯩꯕꯟꯗ", ["thangmeiband", "hijam dewan"], "Near community hall corner", 24.8147, 93.9331, "LOCALITY"),
+    ("lm-minuthong", "IMPHAL_CORE", "Minuthong", "Minuthong Crossing", "ꯃꯤꯅꯨꯊꯣꯡ", ["minuthong", "minu", "bridge"], "North bridge end", 24.8134, 93.9437, "JUNCTION"),
+    ("lm-ahallup", "IMPHAL_CORE", "Nilakuthi", "Ahallup / Nilakuthi", "ꯑꯍꯜꯂꯨꯞ / ꯅꯤꯂꯀꯨꯊꯤ", ["ahallup", "nilakuthi"], "Highway turning", 24.8555, 93.9505, "LOCALITY"),
+    ("lm-yairipok", "IMPHAL_CORE", "Yairipok", "Yairipok Bazar", "ꯌꯥꯏꯔꯤꯄꯣꯛ", ["yairipok", "yairipok bazar"], "Town crossing bus stand", 24.6641, 94.0604, "MARKET"),
+    ("lm-nagajeng", "IMPHAL_CORE", "Haochong, Tamenglong/Noney", "Nagajeng (Nagacheng Village)", "ꯅꯥꯒꯥꯖꯦꯡ / ꯅꯥꯒꯥꯆꯦꯡ", ["nagacheng", "nagacheng village", "nagajeng", "nagaching", "haochong"], "Village main road", 24.9372594, 93.6288786, "VILLAGE"),
+    ("lm-haochong", "IMPHAL_CORE", "Haochong Subdivision", "Haochong", "ꯍꯥꯎꯆꯣꯡ", ["haochong", "haochong bazar"], "Subdivision main road", 24.8823883, 93.6845894, "VILLAGE"),
+    ("lm-tamenglong", "IMPHAL_CORE", "Tamenglong", "Tamenglong Town", "ꯇꯥꯃꯦꯡꯂꯣꯡ", ["tamenglong", "tml"], "Main town market stand", 24.9858596, 93.5039967, "LOCALITY"),
+    ("lm-noney", "IMPHAL_CORE", "Longmei Subdivision", "Noney (Longmei)", "ꯅꯣꯅꯤ / ꯂꯣꯡꯃꯩ", ["noney", "longmei", "noney bazar"], "Main highway market", 24.8599146, 93.6236365, "LOCALITY"),
+    ("lm-kangchup", "IMPHAL_CORE", "Imphal West", "Kangchup", "ꯀꯥꯡꯆꯨꯞ", ["kangchup", "kangchup bazar"], "Main hill road junction", 24.8594453, 93.8096823, "VILLAGE"),
+    ("lm-ukhrul", "IMPHAL_CORE", "Ukhrul", "Ukhrul Town", "ꯎꯈ꯭ꯔꯨꯜ", ["ukhrul", "phungreitang"], "Town market crossing", 25.0978641, 94.3610713, "LOCALITY"),
+    ("lm-senapati", "IMPHAL_CORE", "Senapati", "Senapati Town", "ꯁꯦꯅꯥꯄꯇꯤ", ["senapati", "nh2"], "Main bazar highway bay", 25.2726634, 94.0267486, "LOCALITY"),
+    ("lm-ccpur", "IMPHAL_CORE", "Churachandpur", "Churachandpur (Lamka)", "ꯆꯨꯔꯥꯆꯥꯟꯗꯄꯨꯔ / ꯂꯝꯀꯥ", ["churachandpur", "lamka", "ccpur"], "Main town traffic point", 24.3468839, 93.6994143, "LOCALITY"),
+    ("lm-chandel", "IMPHAL_CORE", "Chandel", "Chandel Town", "ꯆꯥꯟꯗꯦꯜ", ["chandel", "japhou"], "Main town stand", 24.3312009, 94.0011081, "LOCALITY"),
+    ("lm-moreh", "IMPHAL_CORE", "Tengnoupal", "Moreh Town", "ꯃꯣꯔꯦꯍ", ["moreh", "border", "indo myanmar"], "Main bazar crossing", 24.2481189, 94.3028748, "LOCALITY"),
+    ("lm-jiribam", "IMPHAL_CORE", "Jiribam", "Jiribam Town", "ꯖꯤꯔꯤꯕꯥꯝ", ["jiribam", "railway"], "Town bazar / station road", 24.8023996, 93.1165145, "LOCALITY"),
+    ("lm-kangpokpi", "IMPHAL_CORE", "Kangpokpi", "Kangpokpi Town", "ꯀꯥꯡꯄꯣꯛꯄꯤ", ["kangpokpi", "kpi"], "Highway market stand", 25.1527725, 93.9713691, "LOCALITY"),
+    ("lm-wangjing", "IMPHAL_CORE", "Thoubal Subdivision", "Wangjing Bazar", "ꯋꯥꯡꯖꯤꯡ", ["wangjing", "wangjing bazar"], "Main highway market", 24.5983875, 94.0365743, "MARKET"),
+    ("lm-kumbi", "IMPHAL_CORE", "Moirang Block", "Kumbi Bazar", "ꯀꯨꯝꯕꯤ", ["kumbi", "kumbi bazar"], "Main town crossing", 24.4323128, 93.8086939, "MARKET"),
+    ("lm-sugnu", "IMPHAL_CORE", "Kakching Subdivision", "Sugnu Bazar", "ꯁꯨꯒ꯭ꯅꯨ", ["sugnu", "sugnu bazar"], "Main town stand", 24.2962998, 93.874791, "MARKET"),
 ]
 
 SEED_PROVIDERS = []  # No demo/placeholder drivers seeded. Register real providers via API.

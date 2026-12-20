@@ -6,6 +6,8 @@ class LandmarkModel {
   final String pickupTip;
   final double lat;
   final double lng;
+  final String? category;
+  final String? source;
 
   LandmarkModel({
     required this.id,
@@ -15,6 +17,8 @@ class LandmarkModel {
     required this.pickupTip,
     required this.lat,
     required this.lng,
+    this.category,
+    this.source,
   });
 
   factory LandmarkModel.fromJson(Map<String, dynamic> j) => LandmarkModel(
@@ -25,6 +29,8 @@ class LandmarkModel {
         pickupTip: (j['pickupTip'] ?? '') as String,
         lat: (j['lat'] as num).toDouble(),
         lng: (j['lng'] as num).toDouble(),
+        category: j['category'] as String?,
+        source: j['source'] as String?,
       );
 
   String displayName(bool isMeitei) => isMeitei ? '$nameMni — $primaryName' : primaryName;
@@ -179,4 +185,51 @@ class DispatchOfferModel {
         plateNumber: (j['plate_number'] ?? '') as String,
         offeredEarningsPaise: (j['offered_earnings_paise'] as num).toInt(),
       );
+}
+
+class NearbyVehicleModel {
+  final String id;
+  final String vehicleCategory;
+  final double lat;
+  final double lng;
+  final int distanceM;
+  final int etaMin;
+  final String? lastLocationAt;
+
+  const NearbyVehicleModel({
+    required this.id,
+    required this.vehicleCategory,
+    required this.lat,
+    required this.lng,
+    required this.distanceM,
+    required this.etaMin,
+    this.lastLocationAt,
+  });
+
+  factory NearbyVehicleModel.fromJson(Map<String, dynamic> j) => NearbyVehicleModel(
+        id: j['id'] as String,
+        vehicleCategory: (j['vehicleCategory'] ?? 'AUTO') as String,
+        lat: (j['lat'] as num).toDouble(),
+        lng: (j['lng'] as num).toDouble(),
+        distanceM: (j['distanceM'] as num?)?.toInt() ?? 0,
+        etaMin: (j['etaMin'] as num?)?.toInt() ?? 1,
+        lastLocationAt: j['lastLocationAt'] as String?,
+      );
+
+  String get shortLabel {
+    switch (vehicleCategory) {
+      case 'AUTO':
+        return 'Auto';
+      case 'E_RICKSHAW':
+        return 'E-Rickshaw';
+      case 'HATCHBACK':
+        return 'Hatchback';
+      case 'SEDAN':
+        return 'Sedan';
+      case 'BIKE':
+        return 'Bike';
+      default:
+        return vehicleCategory;
+    }
+  }
 }

@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_map/flutter_map.dart';
 import 'package:latlong2/latlong.dart';
 import 'package:manipur_core/manipur_core.dart';
+import 'device_location_service.dart';
 
 class PinnedLocation {
   final double lat;
@@ -30,6 +31,7 @@ class DropPinScreen extends StatefulWidget {
   final double initialLat;
   final double initialLng;
   final List<LandmarkModel> landmarks;
+  final List<NearbyVehicleModel> initialNearbyVehicles;
 
   const DropPinScreen({
     super.key,
@@ -39,6 +41,7 @@ class DropPinScreen extends StatefulWidget {
     required this.initialLat,
     required this.initialLng,
     required this.landmarks,
+    this.initialNearbyVehicles = const [],
   });
 
   @override
@@ -54,15 +57,17 @@ class _DropPinScreenState extends State<DropPinScreen> {
   bool _resolving = false;
   Timer? _debounce;
 
-  String _label = 'Move map or tap to place pin';
+  String _label = 'Move map to set location';
   String _pickupTip = '';
   String? _landmarkId;
+  List<NearbyVehicleModel> _nearbyVehicles = const [];
 
   @override
   void initState() {
     super.initState();
     _center = LatLng(widget.initialLat, widget.initialLng);
     _isPickup = widget.isPickup;
+    _nearbyVehicles = widget.initialNearbyVehicles;
     _resolve(_center);
   }
 
@@ -108,6 +113,13 @@ class _DropPinScreenState extends State<DropPinScreen> {
         _resolving = false;
       });
     }
+    try {
+      final vehicles = await widget.api.getNearbyVehicles(
+        lat: point.latitude,
+        lng: point.longitude,
+      );
+      if (mounted) setState(() => _nearbyVehicles = vehicles);
+    } catch (_) {}
   }
 
   void _zoomBy(double delta) {
@@ -115,11 +127,24 @@ class _DropPinScreenState extends State<DropPinScreen> {
     _mapCtrl.move(_center, next);
   }
 
-  void _recenter() {
-    final start = LatLng(widget.initialLat, widget.initialLng);
-    _mapCtrl.move(start, 15.0);
-    setState(() => _center = start);
-    _resolve(start);
+  Future<void> _recenter() async {
+    try {
+      final fix = await DeviceLocationService.getCurrentLocation();
+      if (!mounted) return;
+      final pt = LatLng(fix.lat, fix.lng);
+      _mapCtrl.move(pt, 16.0);
+      setState(() => _center = pt);
+      _resolve(pt);
+    } on DeviceLocationException catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(e.message)),
+      );
+      final start = LatLng(widget.initialLat, widget.initialLng);
+      _mapCtrl.move(start, 15.0);
+      setState(() => _center = start);
+      _resolve(start);
+    }
   }
 
   void _confirm() {
@@ -138,7 +163,7 @@ class _DropPinScreenState extends State<DropPinScreen> {
   @override
   Widget build(BuildContext context) {
     final accent = _isPickup ? const Color(0xFF16A34A) : ManipurTheme.primaryBlue;
-    final title = _isPickup ? 'Drop Pickup Pin' : 'Drop Destination Pin';
+    final title = _isPickup ? 'Set Pickup Location' : 'Set Destination';
     final btnLabel = _isPickup ? 'Confirm Pickup' : 'Confirm Drop';
 
     return Scaffold(
@@ -156,14 +181,6 @@ class _DropPinScreenState extends State<DropPinScreen> {
               minZoom: 10,
               maxZoom: 19,
               onPositionChanged: _onPositionChanged,
-              onTap: (_, pt) {
-                _mapCtrl.move(pt, _zoom);
-                setState(() {
-                  _center = pt;
-                  _isMoving = false;
-                });
-                _resolve(pt);
-              },
             ),
             children: [
               TileLayer(
@@ -171,32 +188,40 @@ class _DropPinScreenState extends State<DropPinScreen> {
                 userAgentPackageName: 'com.manipur.superapp.customer',
               ),
               MarkerLayer(
-                markers: widget.landmarks
-                    .map(
-                      (lm) => Marker(
-                        point: LatLng(lm.lat, lm.lng),
-                        width: 28,
-                        height: 28,
-                        child: GestureDetector(
-                          onTap: () {
-                            final pt = LatLng(lm.lat, lm.lng);
-                            _mapCtrl.move(pt, 16.0);
-                            setState(() => _center = pt);
-                            _resolve(pt);
-                          },
-                          child: Container(
-                            decoration: BoxDecoration(
-                              color: Colors.white,
-                              shape: BoxShape.circle,
-                              border: Border.all(color: ManipurTheme.primaryBlue, width: 2),
-                              boxShadow: const [BoxShadow(color: Color(0x33000000), blurRadius: 4)],
+                markers: [
+                  ...widget.landmarks.map(
+                    (lm) => Marker(
+                      point: LatLng(lm.lat, lm.lng),
+                      width: 14,
+                      height: 14,
+                      child: Center(
+                        child: Container(
+                          width: 8,
+                          height: 8,
+                          decoration: BoxDecoration(
+                            color: Colors.white.withValues(alpha: 0.9),
+                            shape: BoxShape.circle,
+                            border: Border.all(
+                              color: ManipurTheme.primaryBlue.withValues(alpha: 0.65),
+                              width: 1.6,
                             ),
-                            child: const Icon(Icons.place, size: 16, color: ManipurTheme.primaryBlue),
                           ),
                         ),
                       ),
-                    )
-                    .toList(),
+                    ),
+                  ),
+                  ..._nearbyVehicles.map(
+                    (v) => Marker(
+                      key: ValueKey('drop_nearby_${v.id}_${v.lat}_${v.lng}'),
+                      point: LatLng(v.lat, v.lng),
+                      width: 38,
+                      height: 38,
+                      child: Center(
+                        child: NearbyVehicleMarkerBadge(vehicle: v),
+                      ),
+                    ),
+                  ),
+                ],
               ),
               RichAttributionWidget(
                 attributions: [
@@ -206,49 +231,87 @@ class _DropPinScreenState extends State<DropPinScreen> {
             ],
           ),
 
-          // Top Pickup / Drop switcher pill
+          // Top Pickup / Drop switcher pill + nearby vehicle count badge
           Positioned(
             top: 12,
             left: 16,
             right: 16,
-            child: Center(
-              child: Container(
-                padding: const EdgeInsets.all(4),
-                decoration: BoxDecoration(
-                  color: Colors.white.withValues(alpha: 0.96),
-                  borderRadius: BorderRadius.circular(999),
-                  boxShadow: ManipurTheme.softShadow(color: const Color(0x260F172A)),
-                ),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    GestureDetector(
-                      onTap: () => setState(() => _isPickup = true),
-                      child: AnimatedContainer(
-                        duration: const Duration(milliseconds: 160),
-                        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
-                        decoration: BoxDecoration(
-                          color: _isPickup ? const Color(0xFF16A34A) : Colors.transparent,
-                          borderRadius: BorderRadius.circular(999),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Container(
+                  padding: const EdgeInsets.all(4),
+                  decoration: BoxDecoration(
+                    color: Colors.white.withValues(alpha: 0.96),
+                    borderRadius: BorderRadius.circular(999),
+                    boxShadow: ManipurTheme.softShadow(color: const Color(0x260F172A)),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      GestureDetector(
+                        onTap: () => setState(() => _isPickup = true),
+                        child: AnimatedContainer(
+                          duration: const Duration(milliseconds: 160),
+                          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+                          decoration: BoxDecoration(
+                            color: _isPickup ? const Color(0xFF16A34A) : Colors.transparent,
+                            borderRadius: BorderRadius.circular(999),
+                          ),
+                          child: Text('Pickup', style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w700, color: _isPickup ? Colors.white : ManipurTheme.ink)),
                         ),
-                        child: Text('Pickup', style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w700, color: _isPickup ? Colors.white : ManipurTheme.ink)),
                       ),
-                    ),
-                    GestureDetector(
-                      onTap: () => setState(() => _isPickup = false),
-                      child: AnimatedContainer(
-                        duration: const Duration(milliseconds: 160),
-                        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
-                        decoration: BoxDecoration(
-                          color: !_isPickup ? ManipurTheme.primaryBlue : Colors.transparent,
-                          borderRadius: BorderRadius.circular(999),
+                      GestureDetector(
+                        onTap: () => setState(() => _isPickup = false),
+                        child: AnimatedContainer(
+                          duration: const Duration(milliseconds: 160),
+                          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+                          decoration: BoxDecoration(
+                            color: !_isPickup ? ManipurTheme.primaryBlue : Colors.transparent,
+                            borderRadius: BorderRadius.circular(999),
+                          ),
+                          child: Text('Drop', style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w700, color: !_isPickup ? Colors.white : ManipurTheme.ink)),
                         ),
-                        child: Text('Drop', style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w700, color: !_isPickup ? Colors.white : ManipurTheme.ink)),
                       ),
-                    ),
-                  ],
+                    ],
+                  ),
                 ),
-              ),
+                const SizedBox(height: 8),
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 5),
+                  decoration: BoxDecoration(
+                    color: Colors.white.withValues(alpha: 0.95),
+                    borderRadius: BorderRadius.circular(999),
+                    boxShadow: const [BoxShadow(color: Color(0x1F0F172A), blurRadius: 8)],
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Container(
+                        width: 7,
+                        height: 7,
+                        decoration: BoxDecoration(
+                          color: _nearbyVehicles.isNotEmpty
+                              ? const Color(0xFF16A34A)
+                              : ManipurTheme.muted,
+                          shape: BoxShape.circle,
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                      Text(
+                        _nearbyVehicles.isEmpty
+                            ? 'No vehicles nearby'
+                            : '${_nearbyVehicles.length} ${_nearbyVehicles.length == 1 ? 'vehicle' : 'vehicles'} nearby',
+                        style: const TextStyle(
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w700,
+                          color: ManipurTheme.ink,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
             ),
           ),
 

@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:manipur_core/manipur_core.dart';
+import 'device_location_service.dart';
 import 'drop_pin_screen.dart';
 
 void main() {
@@ -54,7 +55,16 @@ class _ManipurCustomerAppState extends State<ManipurCustomerApp> {
         theme: ManipurTheme.light(isMeitei: s.isMeitei),
         home: Scaffold(
           body: ManipurTheme.gradientScaffoldBody(
-            child: const Center(child: CircularProgressIndicator()),
+            child: Center(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  ManipurTheme.brandLogo(size: 88, padding: 5),
+                  const SizedBox(height: 18),
+                  const CircularProgressIndicator(),
+                ],
+              ),
+            ),
           ),
         ),
       );
@@ -193,16 +203,7 @@ class _LoginScreenState extends State<LoginScreen> {
                             ],
                           ),
                           const SizedBox(height: 8),
-                          Container(
-                            width: 72,
-                            height: 72,
-                            decoration: BoxDecoration(
-                              color: Colors.white.withValues(alpha: 0.18),
-                              shape: BoxShape.circle,
-                              border: Border.all(color: Colors.white.withValues(alpha: 0.35), width: 1.5),
-                            ),
-                            child: const Icon(Icons.directions_car_rounded, size: 38, color: Colors.white),
-                          ),
+                          ManipurTheme.brandLogo(size: 84, padding: 5),
                           const SizedBox(height: 14),
                           Text(
                             s.appTitle,
@@ -335,16 +336,25 @@ class _CustomerHomeScreenState extends State<CustomerHomeScreen> {
   String _pauseMsg = '';
   bool _foodEnabled = false;
   bool _parcelEnabled = false;
+  bool _googlePlacesEnabled = false;
+  bool _osmSearchEnabled = false;
   String _helpline = '';
   List<LandmarkModel> _landmarks = [];
   LandmarkModel? _pickup;
   LandmarkModel? _drop;
   PinnedLocation? _pickupPin;
   PinnedLocation? _dropPin;
+  bool _pickupIsCurrentLocation = false;
+  bool _locatingPickup = false;
+  int _mapFocusVersion = 0;
+  double? _mapFocusLat;
+  double? _mapFocusLng;
   String _mapPinMode = 'pickup'; // 'pickup' | 'drop'
   List<FareQuoteModel> _quotes = [];
+  List<NearbyVehicleModel> _nearbyVehicles = [];
   RideModel? _activeRide;
   String? _lastCompletedRideId;
+  String? _lastBootstrapSig;
   String? _error;
   String? _infoMsg;
   Timer? _syncTimer;
@@ -356,6 +366,11 @@ class _CustomerHomeScreenState extends State<CustomerHomeScreen> {
     super.initState();
     _loadCachedFirst();
     _loadAll(includeLandmarks: true);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) {
+        unawaited(_useCurrentLocation(silent: true));
+      }
+    });
     _syncTimer = Timer.periodic(const Duration(seconds: 2), (_) => _loadAll());
   }
 
@@ -369,8 +384,7 @@ class _CustomerHomeScreenState extends State<CustomerHomeScreen> {
       }
       if (_landmarks.isEmpty && lms.isNotEmpty) {
         _landmarks = lms;
-        _pickup ??= lms.first;
-        _drop ??= lms.length > 1 ? lms[1] : null;
+        // Leave both pickup (GPS default) and drop unset until resolved or chosen.
       }
     });
   }
@@ -379,6 +393,32 @@ class _CustomerHomeScreenState extends State<CustomerHomeScreen> {
   void dispose() {
     _syncTimer?.cancel();
     super.dispose();
+  }
+
+  bool _nearbyListChanged(List<NearbyVehicleModel> next) {
+    if (_nearbyVehicles.length != next.length) return true;
+    for (var i = 0; i < next.length; i++) {
+      final a = _nearbyVehicles[i];
+      final b = next[i];
+      if (a.id != b.id ||
+          a.vehicleCategory != b.vehicleCategory ||
+          a.lat != b.lat ||
+          a.lng != b.lng ||
+          a.etaMin != b.etaMin) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  bool _rideChanged(RideModel? prev, RideModel? next) {
+    if (prev == null && next == null) return false;
+    if (prev == null || next == null) return true;
+    return prev.id != next.id ||
+        prev.status != next.status ||
+        prev.finalFarePaise != next.finalFarePaise ||
+        prev.driver?['lat'] != next.driver?['lat'] ||
+        prev.driver?['lng'] != next.driver?['lng'];
   }
 
   Future<void> _loadAll({bool includeLandmarks = false}) async {
@@ -393,33 +433,84 @@ class _CustomerHomeScreenState extends State<CustomerHomeScreen> {
           : _landmarks;
       final active = await widget.api.getActiveRide();
 
-      await widget.api.cacheBootstrap(boot);
+      List<NearbyVehicleModel> nearby = _nearbyVehicles;
+      if (active == null) {
+        final centerLat = _pickupPin?.lat ??
+            _pickup?.lat ??
+            (lms.isNotEmpty ? lms.first.lat : 24.8074);
+        final centerLng = _pickupPin?.lng ??
+            _pickup?.lng ??
+            (lms.isNotEmpty ? lms.first.lng : 93.9410);
+        try {
+          nearby = await widget.api.getNearbyVehicles(
+            lat: centerLat,
+            lng: centerLng,
+          );
+        } catch (_) {}
+      }
+
+      final nextZonePaused = zone['status'] == 'PAUSED';
+      final nextPauseMsg = (zone['pause_message_en'] ?? '') as String;
+      final nextFood = flags['food_enabled'] == true;
+      final nextParcel = flags['parcel_enabled'] == true;
+      final geo = boot['geo'] as Map<String, dynamic>?;
+      final nextGoogle = geo?['googlePlacesEnabled'] == true;
+      final nextOsm = geo?['osmSearchEnabled'] == true;
+      final nextHelpline = (boot['helplinePhone'] ?? '') as String;
+      final bootSig =
+          '$nextZonePaused|$nextPauseMsg|$nextFood|$nextParcel|$nextGoogle|$nextOsm|$nextHelpline';
+      if (bootSig != _lastBootstrapSig) {
+        _lastBootstrapSig = bootSig;
+        await widget.api.cacheBootstrap(boot);
+      }
       if (includeLandmarks && lms.isNotEmpty) {
         await widget.api.cacheLandmarks(lms);
       }
 
       if (!mounted) return;
+      final nextNearby = active == null ? nearby : const <NearbyVehicleModel>[];
+      final didChange = _offline ||
+          _error != null ||
+          _zonePaused != nextZonePaused ||
+          _pauseMsg != nextPauseMsg ||
+          _foodEnabled != nextFood ||
+          _parcelEnabled != nextParcel ||
+          _googlePlacesEnabled != nextGoogle ||
+          _osmSearchEnabled != nextOsm ||
+          _helpline != nextHelpline ||
+          !identical(_landmarks, lms) ||
+          _rideChanged(_activeRide, active) ||
+          _nearbyListChanged(nextNearby);
+      if (!didChange) return;
+
       String? rateRideId;
       setState(() {
         final prevRide = _activeRide;
         final prevStatus = prevRide?.status;
         _offline = false;
         _error = null;
-        _zonePaused = zone['status'] == 'PAUSED';
-        _pauseMsg = (zone['pause_message_en'] ?? '') as String;
-        _foodEnabled = flags['food_enabled'] == true;
-        _parcelEnabled = flags['parcel_enabled'] == true;
-        _helpline = (boot['helplinePhone'] ?? '') as String;
+        _zonePaused = nextZonePaused;
+        _pauseMsg = nextPauseMsg;
+        _foodEnabled = nextFood;
+        _parcelEnabled = nextParcel;
+        _googlePlacesEnabled = nextGoogle;
+        _osmSearchEnabled = nextOsm;
+        _helpline = nextHelpline;
         _landmarks = lms;
+        _nearbyVehicles = nextNearby;
         if (lms.isEmpty) {
           _pickup = null;
           _drop = null;
         } else {
-          _pickup = lms.firstWhere((l) => l.id == _pickup?.id, orElse: () => lms.first);
-          _drop = lms.firstWhere(
-            (l) => l.id == _drop?.id,
-            orElse: () => lms.length > 1 ? lms[1] : lms.first,
-          );
+          // Only refresh explicitly chosen landmarks; do not pre-select default pickup or drop.
+          if (_pickup != null) {
+            final matches = lms.where((l) => l.id == _pickup!.id);
+            _pickup = matches.isNotEmpty ? matches.first : null;
+          }
+          if (_drop != null) {
+            final matches = lms.where((l) => l.id == _drop!.id);
+            _drop = matches.isNotEmpty ? matches.first : null;
+          }
         }
         if (prevStatus != null && active == null && !_userCancelled) {
           _infoMsg = prevStatus == 'TRIP_STARTED'
@@ -540,7 +631,70 @@ class _CustomerHomeScreenState extends State<CustomerHomeScreen> {
     msgCtrl.dispose();
   }
 
-  Future<void> _handleHomeMapTap(double lat, double lng) async {
+  Future<void> _refreshNearbyVehicles({double? lat, double? lng}) async {
+    if (_activeRide != null) return;
+    final targetLat = lat ?? _pickupPin?.lat ?? _pickup?.lat ?? 24.8074;
+    final targetLng = lng ?? _pickupPin?.lng ?? _pickup?.lng ?? 93.9410;
+    try {
+      final vehicles = await widget.api.getNearbyVehicles(
+        lat: targetLat,
+        lng: targetLng,
+      );
+      if (mounted && _activeRide == null) setState(() => _nearbyVehicles = vehicles);
+    } catch (_) {}
+  }
+
+  Future<void> _useCurrentLocation({bool silent = false}) async {
+    if (_locatingPickup || _activeRide != null) return;
+    setState(() {
+      _locatingPickup = true;
+      if (!silent) _error = null;
+    });
+    try {
+      final fix = await DeviceLocationService.getCurrentLocation();
+      String label =
+          'Current location (${fix.lat.toStringAsFixed(5)}, ${fix.lng.toStringAsFixed(5)})';
+      String tip = '';
+      String? lmId;
+      try {
+        final res = await widget.api.reverseGeocode(fix.lat, fix.lng);
+        label = (widget.strings.isMeitei
+            ? (res['labelMni'] ?? res['label'])
+            : res['label']) as String;
+        tip = (res['pickupTip'] ?? '') as String;
+        lmId = res['nearestLandmarkId'] as String?;
+      } catch (_) {}
+      if (!mounted || _activeRide != null) return;
+      final pin = PinnedLocation(
+        lat: fix.lat,
+        lng: fix.lng,
+        label: label,
+        pickupTip: tip,
+        landmarkId: lmId,
+        isPickup: true,
+      );
+      setState(() {
+        _pickupPin = pin;
+        _pickupIsCurrentLocation = true;
+        _mapPinMode = 'drop';
+        _quotes = [];
+        _mapFocusLat = fix.lat;
+        _mapFocusLng = fix.lng;
+        _mapFocusVersion++;
+        _infoMsg = 'Pickup set to current location: $label';
+      });
+      unawaited(_refreshNearbyVehicles(lat: fix.lat, lng: fix.lng));
+    } on DeviceLocationException catch (e) {
+      if (!mounted) return;
+      if (!silent) {
+        setState(() => _error = e.message);
+      }
+    } finally {
+      if (mounted) setState(() => _locatingPickup = false);
+    }
+  }
+
+  Future<void> _handleHomeCenterChanged(double lat, double lng) async {
     if (_activeRide != null) return;
     final isPickup = _mapPinMode == 'pickup';
     String label = 'Pinned (${lat.toStringAsFixed(5)}, ${lng.toStringAsFixed(5)})';
@@ -552,43 +706,93 @@ class _CustomerHomeScreenState extends State<CustomerHomeScreen> {
       tip = (res['pickupTip'] ?? '') as String;
       lmId = res['nearestLandmarkId'] as String?;
     } catch (_) {}
-    if (!mounted) return;
-    final pin = PinnedLocation(lat: lat, lng: lng, label: label, pickupTip: tip, landmarkId: lmId);
+    if (!mounted || _activeRide != null) return;
+    final pin = PinnedLocation(
+      lat: lat,
+      lng: lng,
+      label: label,
+      pickupTip: tip,
+      landmarkId: lmId,
+      isPickup: isPickup,
+    );
     setState(() {
       if (isPickup) {
         _pickupPin = pin;
-        _mapPinMode = 'drop'; // Auto-advance to Drop so user sets both points in 2 taps!
-        _infoMsg = 'Pickup set: $label — now tap map for Drop.';
+        _pickupIsCurrentLocation = false;
+        _infoMsg = 'Pickup set: $label';
       } else {
         _dropPin = pin;
         _infoMsg = 'Drop set: $label';
       }
       _quotes = [];
     });
+    if (isPickup) {
+      unawaited(_refreshNearbyVehicles(lat: lat, lng: lng));
+    }
   }
 
-  void _handleHomeLandmarkTap(LandmarkModel lm) {
-    if (_activeRide != null) return;
-    final isPickup = _mapPinMode == 'pickup';
-    final pin = PinnedLocation(
-      lat: lm.lat,
-      lng: lm.lng,
-      label: lm.displayName(widget.strings.isMeitei),
-      pickupTip: lm.pickupTip,
-      landmarkId: lm.id,
-    );
+  void _switchHomePinMode(String mode) {
+    final targetLat = mode == 'pickup'
+        ? (_pickupPin?.lat ?? _pickup?.lat)
+        : (_dropPin?.lat ?? _drop?.lat);
+    final targetLng = mode == 'pickup'
+        ? (_pickupPin?.lng ?? _pickup?.lng)
+        : (_dropPin?.lng ?? _drop?.lng);
     setState(() {
-      if (isPickup) {
-        _pickup = lm;
-        _pickupPin = pin;
-        _mapPinMode = 'drop';
-        _infoMsg = 'Pickup snapped to ${lm.primaryName} — now tap Drop.';
+      _mapPinMode = mode;
+      if (targetLat != null && targetLng != null) {
+        _mapFocusLat = targetLat;
+        _mapFocusLng = targetLng;
+        _mapFocusVersion++;
+      }
+    });
+  }
+
+  Future<void> _openDropSearchSheet() async {
+    final selected = await showModalBottomSheet<LandmarkModel>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.white,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+      ),
+      builder: (_) => _DestinationSearchSheet(
+        api: widget.api,
+        landmarks: _landmarks,
+        isMeitei: widget.strings.isMeitei,
+        googlePlacesEnabled: _googlePlacesEnabled,
+        osmSearchEnabled: _osmSearchEnabled,
+        onPickOnMap: () {
+          Navigator.of(context).pop();
+          _openPinPicker(isPickup: false);
+        },
+      ),
+    );
+    if (selected == null || !mounted) return;
+    final isExternalPlace = selected.source == 'google' ||
+        selected.source == 'osm' ||
+        selected.id.startsWith('gplace:') ||
+        selected.id.startsWith('osm:');
+    setState(() {
+      if (isExternalPlace) {
+        _dropPin = PinnedLocation(
+          lat: selected.lat,
+          lng: selected.lng,
+          label: selected.primaryName,
+          pickupTip: selected.pickupTip,
+          isPickup: false,
+        );
       } else {
-        _drop = lm;
-        _dropPin = pin;
-        _infoMsg = 'Drop snapped to ${lm.primaryName}.';
+        _drop = selected;
+        _dropPin = null;
       }
       _quotes = [];
+      if (_mapPinMode == 'drop') {
+        _mapFocusLat = selected.lat;
+        _mapFocusLng = selected.lng;
+        _mapFocusVersion++;
+      }
+      _infoMsg = 'Drop set: ${isExternalPlace ? selected.primaryName : selected.displayName(widget.strings.isMeitei)}';
     });
   }
 
@@ -610,6 +814,7 @@ class _CustomerHomeScreenState extends State<CustomerHomeScreen> {
           initialLat: initLat,
           initialLng: initLng,
           landmarks: _landmarks,
+          initialNearbyVehicles: _nearbyVehicles,
         ),
       ),
     );
@@ -617,6 +822,7 @@ class _CustomerHomeScreenState extends State<CustomerHomeScreen> {
     setState(() {
       if (picked.isPickup) {
         _pickupPin = picked;
+        _pickupIsCurrentLocation = false;
         _mapPinMode = 'drop';
       } else {
         _dropPin = picked;
@@ -624,11 +830,20 @@ class _CustomerHomeScreenState extends State<CustomerHomeScreen> {
       _quotes = [];
       _infoMsg = picked.isPickup ? 'Pickup pin set: ${picked.label}' : 'Drop pin set: ${picked.label}';
     });
+    if (picked.isPickup) {
+      unawaited(_refreshNearbyVehicles(lat: picked.lat, lng: picked.lng));
+    }
   }
 
   Future<void> _fetchQuotes() async {
-    if (_pickupPin == null && _pickup == null) return;
-    if (_dropPin == null && _drop == null) return;
+    if (_pickupPin == null && _pickup == null) {
+      setState(() => _error = 'Please set your pickup location (use GPS, tap the map, or choose a landmark).');
+      return;
+    }
+    if (_dropPin == null && _drop == null) {
+      setState(() => _error = 'Please set your destination location.');
+      return;
+    }
     setState(() => _error = null);
     try {
       final q = await widget.api.getRideQuotes(
@@ -699,7 +914,16 @@ class _CustomerHomeScreenState extends State<CustomerHomeScreen> {
     final s = widget.strings;
     return Scaffold(
       appBar: AppBar(
-        title: Text(s.appTitle),
+        title: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ManipurTheme.brandLogo(size: 32, padding: 2, shadow: false),
+            const SizedBox(width: 10),
+            Flexible(
+              child: Text(s.appTitle, overflow: TextOverflow.ellipsis),
+            ),
+          ],
+        ),
         flexibleSpace: ManipurTheme.gradientAppBarBackground(),
         actions: [
           IconButton(icon: const Icon(Icons.support_agent_rounded), onPressed: _openSupportDialog, tooltip: 'Support'),
@@ -744,33 +968,266 @@ class _CustomerHomeScreenState extends State<CustomerHomeScreen> {
                               ],
                             ],
                           ),
-                          const SizedBox(height: 16),
-
-                          // Live Dynamic Home Map (tap anywhere or tap a landmark to place Pickup/Drop pin)
-                          LiveMapCard(
-                            height: 245,
-                            pickupLat: _activeRide?.pickupLat ?? _pickupPin?.lat ?? _pickup?.lat,
-                            pickupLng: _activeRide?.pickupLng ?? _pickupPin?.lng ?? _pickup?.lng,
-                            dropLat: _activeRide?.dropLat ?? _dropPin?.lat ?? _drop?.lat,
-                            dropLng: _activeRide?.dropLng ?? _dropPin?.lng ?? _drop?.lng,
-                            driverLat: (_activeRide?.driver?['lat'] as num?)?.toDouble(),
-                            driverLng: (_activeRide?.driver?['lng'] as num?)?.toDouble(),
-                            landmarks: _landmarks,
-                            badgeText: _activeRide != null ? 'Live Ride Map' : null,
-                            showModeSwitcher: _activeRide == null,
-                            activePinMode: _activeRide == null ? _mapPinMode : null,
-                            onPinModeChanged: _activeRide == null
-                                ? (mode) => setState(() => _mapPinMode = mode)
-                                : null,
-                            onMapTap: _activeRide == null ? _handleHomeMapTap : null,
-                            onLandmarkTap: _activeRide == null ? _handleHomeLandmarkTap : null,
-                            actionLabel: _activeRide == null ? 'Full Map' : null,
-                            onActionTap: _activeRide == null
-                                ? () => _openPinPicker(isPickup: _mapPinMode == 'pickup')
-                                : null,
-                            userAgentPackageName: 'com.manipur.superapp.customer',
-                          ),
                           const SizedBox(height: 14),
+
+                          if (_activeRide == null) ...[
+                            // Modern "Where to?" Booking Card (top, directly below Ride bar)
+                            Container(
+                              padding: const EdgeInsets.all(18),
+                              decoration: BoxDecoration(
+                                color: Colors.white,
+                                borderRadius: BorderRadius.circular(20),
+                                border: Border.all(color: ManipurTheme.border),
+                                boxShadow: ManipurTheme.softShadow(),
+                              ),
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  const Text('Where are you going?', style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800, color: ManipurTheme.ink)),
+                                  const SizedBox(height: 4),
+                                  const Text('Search your destination or move the map under the pin', style: TextStyle(fontSize: 12.5, color: ManipurTheme.muted)),
+                                  const SizedBox(height: 14),
+                                  Row(
+                                    crossAxisAlignment: CrossAxisAlignment.center,
+                                    children: [
+                                      Expanded(
+                                        child: _pickupPin != null
+                                            ? InputDecorator(
+                                                decoration: InputDecoration(
+                                                  labelText: _pickupIsCurrentLocation
+                                                      ? '${s.pickup} (Current Location)'
+                                                      : '${s.pickup} (Pinned)',
+                                                  prefixIcon: Icon(
+                                                    _pickupIsCurrentLocation
+                                                        ? Icons.my_location_rounded
+                                                        : Icons.person_pin_circle_rounded,
+                                                    color: const Color(0xFF16A34A),
+                                                    size: 20,
+                                                  ),
+                                                  suffixIcon: IconButton(
+                                                    icon: const Icon(Icons.close_rounded, size: 18),
+                                                    onPressed: () {
+                                                      setState(() {
+                                                        _pickupPin = null;
+                                                        _pickupIsCurrentLocation = false;
+                                                        _mapPinMode = 'pickup';
+                                                      });
+                                                      unawaited(_refreshNearbyVehicles(lat: _pickup?.lat, lng: _pickup?.lng));
+                                                    },
+                                                  ),
+                                                ),
+                                                child: Text(_pickupPin!.label, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600)),
+                                              )
+                                            : (_locatingPickup && _pickup == null)
+                                                ? InputDecorator(
+                                                    decoration: InputDecoration(
+                                                      labelText: '${s.pickup} (Current Location)',
+                                                      prefixIcon: const Icon(
+                                                        Icons.my_location_rounded,
+                                                        color: Color(0xFF16A34A),
+                                                        size: 20,
+                                                      ),
+                                                    ),
+                                                    child: const Text(
+                                                      'Detecting current location…',
+                                                      maxLines: 1,
+                                                      overflow: TextOverflow.ellipsis,
+                                                      style: TextStyle(fontSize: 13.5, color: ManipurTheme.muted),
+                                                    ),
+                                                  )
+                                                : DropdownButtonFormField<LandmarkModel>(
+                                                    value: _pickup,
+                                                    isExpanded: true,
+                                                    hint: const Text(
+                                                      'Choose pickup or move the map',
+                                                      overflow: TextOverflow.ellipsis,
+                                                      style: TextStyle(fontSize: 13),
+                                                    ),
+                                                    decoration: InputDecoration(
+                                                      labelText: s.pickup,
+                                                      prefixIcon: const Icon(Icons.circle, color: Color(0xFF16A34A), size: 12),
+                                                    ),
+                                                    items: _landmarks
+                                                        .map((l) => DropdownMenuItem(value: l, child: Text(l.displayName(s.isMeitei), overflow: TextOverflow.ellipsis)))
+                                                        .toList(),
+                                                    onChanged: (v) {
+                                                      setState(() {
+                                                        _pickup = v;
+                                                        _pickupIsCurrentLocation = false;
+                                                        if (v != null) {
+                                                          _mapPinMode = 'drop';
+                                                          _mapFocusLat = v.lat;
+                                                          _mapFocusLng = v.lng;
+                                                          _mapFocusVersion++;
+                                                        }
+                                                      });
+                                                      if (v != null) {
+                                                        unawaited(_refreshNearbyVehicles(lat: v.lat, lng: v.lng));
+                                                      }
+                                                    },
+                                                  ),
+                                      ),
+                                      const SizedBox(width: 8),
+                                      IconButton.filledTonal(
+                                        tooltip: 'Use current location for pickup',
+                                        style: IconButton.styleFrom(
+                                          backgroundColor: const Color(0xFFDCFCE7),
+                                          foregroundColor: const Color(0xFF15803D),
+                                          minimumSize: const Size(48, 48),
+                                        ),
+                                        icon: _locatingPickup
+                                            ? const SizedBox(
+                                                width: 18,
+                                                height: 18,
+                                                child: CircularProgressIndicator(
+                                                  strokeWidth: 2,
+                                                  color: Color(0xFF15803D),
+                                                ),
+                                              )
+                                            : const Icon(Icons.my_location_rounded),
+                                        onPressed: _locatingPickup
+                                            ? null
+                                            : () => _useCurrentLocation(),
+                                      ),
+                                      const SizedBox(width: 6),
+                                      IconButton.filledTonal(
+                                        tooltip: 'Adjust pickup on full map',
+                                        style: IconButton.styleFrom(
+                                          backgroundColor: const Color(0xFFDCFCE7),
+                                          foregroundColor: const Color(0xFF15803D),
+                                          minimumSize: const Size(48, 48),
+                                        ),
+                                        icon: const Icon(Icons.map_rounded),
+                                        onPressed: () => _openPinPicker(isPickup: true),
+                                      ),
+                                    ],
+                                  ),
+                                  const SizedBox(height: 12),
+                                  // Prominent Uber/Rapido-style Drop Location Search Bar
+                                  Row(
+                                    crossAxisAlignment: CrossAxisAlignment.center,
+                                    children: [
+                                      Expanded(
+                                        child: Material(
+                                          color: Colors.transparent,
+                                          child: InkWell(
+                                            borderRadius: BorderRadius.circular(14),
+                                            onTap: _openDropSearchSheet,
+                                            child: Container(
+                                              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 13),
+                                              decoration: BoxDecoration(
+                                                color: ManipurTheme.surfaceSoft,
+                                                borderRadius: BorderRadius.circular(14),
+                                                border: Border.all(
+                                                  color: ManipurTheme.primaryBlue,
+                                                  width: 1.8,
+                                                ),
+                                                boxShadow: const [
+                                                  BoxShadow(
+                                                    color: Color(0x181D4ED8),
+                                                    blurRadius: 10,
+                                                    offset: Offset(0, 3),
+                                                  ),
+                                                ],
+                                              ),
+                                              child: Row(
+                                                children: [
+                                                  Container(
+                                                    width: 30,
+                                                    height: 30,
+                                                    decoration: const BoxDecoration(
+                                                      color: ManipurTheme.primaryBlue,
+                                                      shape: BoxShape.circle,
+                                                    ),
+                                                    child: const Icon(
+                                                      Icons.search_rounded,
+                                                      color: Colors.white,
+                                                      size: 18,
+                                                    ),
+                                                  ),
+                                                  const SizedBox(width: 10),
+                                                  Expanded(
+                                                    child: Column(
+                                                      crossAxisAlignment: CrossAxisAlignment.start,
+                                                      mainAxisSize: MainAxisSize.min,
+                                                      children: [
+                                                        Text(
+                                                          _dropPin != null
+                                                              ? '${s.destination} (Pinned)'
+                                                              : s.destination,
+                                                          style: const TextStyle(
+                                                            fontSize: 11,
+                                                            fontWeight: FontWeight.w700,
+                                                            color: ManipurTheme.primaryBlue,
+                                                          ),
+                                                        ),
+                                                        const SizedBox(height: 1),
+                                                        Text(
+                                                          _dropPin?.label ??
+                                                              _drop?.displayName(s.isMeitei) ??
+                                                              'Search drop location…',
+                                                          maxLines: 1,
+                                                          overflow: TextOverflow.ellipsis,
+                                                          style: TextStyle(
+                                                            fontSize: 15,
+                                                            fontWeight: (_dropPin != null || _drop != null)
+                                                                ? FontWeight.w800
+                                                                : FontWeight.w600,
+                                                            color: (_dropPin != null || _drop != null)
+                                                                ? ManipurTheme.ink
+                                                                : ManipurTheme.muted,
+                                                          ),
+                                                        ),
+                                                      ],
+                                                    ),
+                                                  ),
+                                                  if (_dropPin != null || _drop != null)
+                                                    IconButton(
+                                                      visualDensity: VisualDensity.compact,
+                                                      tooltip: 'Clear drop location',
+                                                      icon: const Icon(Icons.close_rounded, size: 18, color: ManipurTheme.primaryBlueDark),
+                                                      onPressed: () => setState(() {
+                                                        _dropPin = null;
+                                                        _drop = null;
+                                                        _quotes = [];
+                                                      }),
+                                                    )
+                                                  else
+                                                    const Icon(
+                                                      Icons.arrow_forward_ios_rounded,
+                                                      size: 14,
+                                                      color: ManipurTheme.primaryBlue,
+                                                    ),
+                                                ],
+                                              ),
+                                            ),
+                                          ),
+                                        ),
+                                      ),
+                                      const SizedBox(width: 8),
+                                      IconButton.filledTonal(
+                                        tooltip: 'Adjust destination on full map',
+                                        style: IconButton.styleFrom(
+                                          backgroundColor: ManipurTheme.primaryBlue,
+                                          foregroundColor: Colors.white,
+                                          minimumSize: const Size(52, 52),
+                                        ),
+                                        icon: const Icon(Icons.map_rounded),
+                                        onPressed: () => _openPinPicker(isPickup: false),
+                                      ),
+                                    ],
+                                  ),
+                                  const SizedBox(height: 16),
+                                  ManipurTheme.gradientButton(
+                                    label: s.getQuotes,
+                                    icon: Icons.search_rounded,
+                                    onPressed: (_offline || _zonePaused) ? null : _fetchQuotes,
+                                  ),
+                                ],
+                              ),
+                            ),
+                            const SizedBox(height: 12),
+                          ],
 
                           if (_infoMsg != null) ...[
                             Container(
@@ -803,6 +1260,107 @@ class _CustomerHomeScreenState extends State<CustomerHomeScreen> {
                             ),
                             const SizedBox(height: 12),
                           ],
+
+                          if (_activeRide == null && _quotes.isNotEmpty) ...[
+                            const Padding(
+                              padding: EdgeInsets.only(left: 4, bottom: 8),
+                              child: Text('Available rides', style: TextStyle(fontSize: 15, fontWeight: FontWeight.w800, color: ManipurTheme.ink)),
+                            ),
+                            ..._quotes.map((q) => Container(
+                                  margin: const EdgeInsets.only(bottom: 10),
+                                  padding: const EdgeInsets.all(14),
+                                  decoration: BoxDecoration(
+                                    color: Colors.white,
+                                    borderRadius: BorderRadius.circular(16),
+                                    border: Border.all(color: ManipurTheme.border),
+                                    boxShadow: ManipurTheme.softShadow(color: const Color(0x0D1D4ED8)),
+                                  ),
+                                  child: Row(
+                                    children: [
+                                      Container(
+                                        width: 48,
+                                        height: 48,
+                                        decoration: BoxDecoration(
+                                          color: ManipurTheme.surfaceSoft,
+                                          borderRadius: BorderRadius.circular(12),
+                                        ),
+                                        child: Icon(_vehicleIcon(q.vehicleCategory), color: ManipurTheme.primaryBlue, size: 26),
+                                      ),
+                                      const SizedBox(width: 12),
+                                      Expanded(
+                                        child: Column(
+                                          crossAxisAlignment: CrossAxisAlignment.start,
+                                          children: [
+                                            Text(s.isMeitei ? q.labelMni : q.label, style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 15, color: ManipurTheme.ink)),
+                                            const SizedBox(height: 2),
+                                            Text('${(q.distanceM / 1000).toStringAsFixed(1)} km • ~${q.etaMin} min • incl. GST',
+                                                style: const TextStyle(fontSize: 12, color: ManipurTheme.muted)),
+                                          ],
+                                        ),
+                                      ),
+                                      Column(
+                                        crossAxisAlignment: CrossAxisAlignment.end,
+                                        children: [
+                                          Text(formatInr(q.totalPaise), style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 17, color: ManipurTheme.ink)),
+                                          const SizedBox(height: 6),
+                                          InkWell(
+                                            borderRadius: BorderRadius.circular(10),
+                                            onTap: () => _book(q),
+                                            child: Container(
+                                              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
+                                              decoration: BoxDecoration(
+                                                gradient: ManipurTheme.buttonGradient,
+                                                borderRadius: BorderRadius.circular(10),
+                                              ),
+                                              child: Text(s.bookCash, style: const TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.w700)),
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ],
+                                  ),
+                                )),
+                            const SizedBox(height: 6),
+                          ],
+
+                          // Live Dynamic Home Map (Uber/Rapido fixed center-pin drag)
+                          LiveMapCard(
+                            height: 245,
+                            pickupLat: _activeRide?.pickupLat ?? _pickupPin?.lat ?? _pickup?.lat,
+                            pickupLng: _activeRide?.pickupLng ?? _pickupPin?.lng ?? _pickup?.lng,
+                            dropLat: _activeRide?.dropLat ?? _dropPin?.lat ?? _drop?.lat,
+                            dropLng: _activeRide?.dropLng ?? _dropPin?.lng ?? _drop?.lng,
+                            driverLat: (_activeRide?.driver?['lat'] as num?)?.toDouble(),
+                            driverLng: (_activeRide?.driver?['lng'] as num?)?.toDouble(),
+                            landmarks: _landmarks,
+                            nearbyVehicles: _activeRide == null ? _nearbyVehicles : const [],
+                            onVehicleTap: _activeRide == null
+                                ? (v) => setState(() {
+                                      final km = (v.distanceM / 1000).toStringAsFixed(1);
+                                      _infoMsg = '${v.shortLabel} available • $km km (~${v.etaMin} min away)';
+                                    })
+                                : null,
+                            badgeText: _activeRide != null ? 'Live Ride Map' : null,
+                            showModeSwitcher: _activeRide == null,
+                            activePinMode: _activeRide == null ? _mapPinMode : null,
+                            onPinModeChanged: _activeRide == null ? _switchHomePinMode : null,
+                            centerPinMode: _activeRide == null,
+                            onCenterLocationChanged:
+                                _activeRide == null ? _handleHomeCenterChanged : null,
+                            actionLabel: _activeRide == null ? 'Full Map' : null,
+                            onActionTap: _activeRide == null
+                                ? () => _openPinPicker(isPickup: _mapPinMode == 'pickup')
+                                : null,
+                            focusVersion: _mapFocusVersion,
+                            focusLat: _mapFocusLat,
+                            focusLng: _mapFocusLng,
+                            userAgentPackageName: 'com.manipur.superapp.customer',
+                          ),
+                          if (_activeRide == null && (!_offline || _nearbyVehicles.isNotEmpty)) ...[
+                            const SizedBox(height: 10),
+                            _NearbyVehiclesBar(vehicles: _nearbyVehicles),
+                          ],
+                          const SizedBox(height: 14),
 
                           if (_activeRide != null) ...[
                             // Polished Active Ride Tracker Card
@@ -916,178 +1474,6 @@ class _CustomerHomeScreenState extends State<CustomerHomeScreen> {
                                 ],
                               ),
                             ),
-                          ] else ...[
-                            // Modern "Where to?" Booking Card
-                            Container(
-                              padding: const EdgeInsets.all(20),
-                              decoration: BoxDecoration(
-                                color: Colors.white,
-                                borderRadius: BorderRadius.circular(20),
-                                border: Border.all(color: ManipurTheme.border),
-                                boxShadow: ManipurTheme.softShadow(),
-                              ),
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  const Text('Where are you going?', style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800, color: ManipurTheme.ink)),
-                                  const SizedBox(height: 4),
-                                  const Text('Choose a landmark or drop a pin on the map', style: TextStyle(fontSize: 12.5, color: ManipurTheme.muted)),
-                                  const SizedBox(height: 16),
-                                  Row(
-                                    crossAxisAlignment: CrossAxisAlignment.center,
-                                    children: [
-                                      Expanded(
-                                        child: _pickupPin != null
-                                            ? InputDecorator(
-                                                decoration: InputDecoration(
-                                                  labelText: '${s.pickup} (Pinned)',
-                                                  prefixIcon: const Icon(Icons.person_pin_circle_rounded, color: Color(0xFF16A34A), size: 20),
-                                                  suffixIcon: IconButton(
-                                                    icon: const Icon(Icons.close_rounded, size: 18),
-                                                    onPressed: () => setState(() => _pickupPin = null),
-                                                  ),
-                                                ),
-                                                child: Text(_pickupPin!.label, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600)),
-                                              )
-                                            : DropdownButtonFormField<LandmarkModel>(
-                                                value: _pickup,
-                                                isExpanded: true,
-                                                decoration: InputDecoration(
-                                                  labelText: s.pickup,
-                                                  prefixIcon: const Icon(Icons.circle, color: Color(0xFF16A34A), size: 12),
-                                                ),
-                                                items: _landmarks
-                                                    .map((l) => DropdownMenuItem(value: l, child: Text(l.displayName(s.isMeitei), overflow: TextOverflow.ellipsis)))
-                                                    .toList(),
-                                                onChanged: (v) => setState(() => _pickup = v),
-                                              ),
-                                      ),
-                                      const SizedBox(width: 8),
-                                      IconButton.filledTonal(
-                                        tooltip: 'Drop pickup pin on map',
-                                        style: IconButton.styleFrom(
-                                          backgroundColor: const Color(0xFFDCFCE7),
-                                          foregroundColor: const Color(0xFF15803D),
-                                          minimumSize: const Size(48, 48),
-                                        ),
-                                        icon: const Icon(Icons.map_rounded),
-                                        onPressed: () => _openPinPicker(isPickup: true),
-                                      ),
-                                    ],
-                                  ),
-                                  const SizedBox(height: 12),
-                                  Row(
-                                    crossAxisAlignment: CrossAxisAlignment.center,
-                                    children: [
-                                      Expanded(
-                                        child: _dropPin != null
-                                            ? InputDecorator(
-                                                decoration: InputDecoration(
-                                                  labelText: '${s.destination} (Pinned)',
-                                                  prefixIcon: const Icon(Icons.flag_rounded, color: ManipurTheme.primaryBlue, size: 20),
-                                                  suffixIcon: IconButton(
-                                                    icon: const Icon(Icons.close_rounded, size: 18),
-                                                    onPressed: () => setState(() => _dropPin = null),
-                                                  ),
-                                                ),
-                                                child: Text(_dropPin!.label, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600)),
-                                              )
-                                            : DropdownButtonFormField<LandmarkModel>(
-                                                value: _drop,
-                                                isExpanded: true,
-                                                decoration: InputDecoration(
-                                                  labelText: s.destination,
-                                                  prefixIcon: const Icon(Icons.location_on_rounded, color: ManipurTheme.primaryBlue, size: 20),
-                                                ),
-                                                items: _landmarks
-                                                    .map((l) => DropdownMenuItem(value: l, child: Text(l.displayName(s.isMeitei), overflow: TextOverflow.ellipsis)))
-                                                    .toList(),
-                                                onChanged: (v) => setState(() => _drop = v),
-                                              ),
-                                      ),
-                                      const SizedBox(width: 8),
-                                      IconButton.filledTonal(
-                                        tooltip: 'Drop destination pin on map',
-                                        style: IconButton.styleFrom(
-                                          backgroundColor: ManipurTheme.surfaceSoft,
-                                          foregroundColor: ManipurTheme.primaryBlue,
-                                          minimumSize: const Size(48, 48),
-                                        ),
-                                        icon: const Icon(Icons.map_rounded),
-                                        onPressed: () => _openPinPicker(isPickup: false),
-                                      ),
-                                    ],
-                                  ),
-                                  const SizedBox(height: 18),
-                                  ManipurTheme.gradientButton(
-                                    label: s.getQuotes,
-                                    icon: Icons.search_rounded,
-                                    onPressed: (_offline || _zonePaused) ? null : _fetchQuotes,
-                                  ),
-                                ],
-                              ),
-                            ),
-                            if (_quotes.isNotEmpty) ...[
-                              const SizedBox(height: 18),
-                              const Padding(
-                                padding: EdgeInsets.only(left: 4, bottom: 8),
-                                child: Text('Available rides', style: TextStyle(fontSize: 15, fontWeight: FontWeight.w800, color: ManipurTheme.ink)),
-                              ),
-                              ..._quotes.map((q) => Container(
-                                    margin: const EdgeInsets.only(bottom: 10),
-                                    padding: const EdgeInsets.all(14),
-                                    decoration: BoxDecoration(
-                                      color: Colors.white,
-                                      borderRadius: BorderRadius.circular(16),
-                                      border: Border.all(color: ManipurTheme.border),
-                                      boxShadow: ManipurTheme.softShadow(color: const Color(0x0D1D4ED8)),
-                                    ),
-                                    child: Row(
-                                      children: [
-                                        Container(
-                                          width: 48,
-                                          height: 48,
-                                          decoration: BoxDecoration(
-                                            color: ManipurTheme.surfaceSoft,
-                                            borderRadius: BorderRadius.circular(12),
-                                          ),
-                                          child: Icon(_vehicleIcon(q.vehicleCategory), color: ManipurTheme.primaryBlue, size: 26),
-                                        ),
-                                        const SizedBox(width: 12),
-                                        Expanded(
-                                          child: Column(
-                                            crossAxisAlignment: CrossAxisAlignment.start,
-                                            children: [
-                                              Text(s.isMeitei ? q.labelMni : q.label, style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 15, color: ManipurTheme.ink)),
-                                              const SizedBox(height: 2),
-                                              Text('${(q.distanceM / 1000).toStringAsFixed(1)} km • ~${q.etaMin} min • incl. GST',
-                                                  style: const TextStyle(fontSize: 12, color: ManipurTheme.muted)),
-                                            ],
-                                          ),
-                                        ),
-                                        Column(
-                                          crossAxisAlignment: CrossAxisAlignment.end,
-                                          children: [
-                                            Text(formatInr(q.totalPaise), style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 17, color: ManipurTheme.ink)),
-                                            const SizedBox(height: 6),
-                                            InkWell(
-                                              borderRadius: BorderRadius.circular(10),
-                                              onTap: () => _book(q),
-                                              child: Container(
-                                                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
-                                                decoration: BoxDecoration(
-                                                  gradient: ManipurTheme.buttonGradient,
-                                                  borderRadius: BorderRadius.circular(10),
-                                                ),
-                                                child: Text(s.bookCash, style: const TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.w700)),
-                                              ),
-                                            ),
-                                          ],
-                                        ),
-                                      ],
-                                    ),
-                                  )),
-                            ],
                           ],
                           const SizedBox(height: 20),
                           Text(
@@ -1135,6 +1521,438 @@ class _ServicePill extends StatelessWidget {
             Icon(icon, color: active ? Colors.white : ManipurTheme.primaryBlue, size: 22),
             const SizedBox(width: 8),
             Text(label, style: TextStyle(fontWeight: FontWeight.w700, fontSize: 14, color: active ? Colors.white : ManipurTheme.ink)),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _NearbyVehiclesBar extends StatelessWidget {
+  final List<NearbyVehicleModel> vehicles;
+
+  const _NearbyVehiclesBar({required this.vehicles});
+
+  @override
+  Widget build(BuildContext context) {
+    final counts = <String, int>{};
+    final minEta = <String, int>{};
+    for (final v in vehicles) {
+      counts[v.vehicleCategory] = (counts[v.vehicleCategory] ?? 0) + 1;
+      final prev = minEta[v.vehicleCategory];
+      if (prev == null || v.etaMin < prev) {
+        minEta[v.vehicleCategory] = v.etaMin;
+      }
+    }
+
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: ManipurTheme.border),
+        boxShadow: ManipurTheme.softShadow(color: const Color(0x0A1D4ED8)),
+      ),
+      child: Row(
+        children: [
+          Container(
+            width: 8,
+            height: 8,
+            decoration: BoxDecoration(
+              color: vehicles.isNotEmpty ? const Color(0xFF16A34A) : ManipurTheme.muted,
+              shape: BoxShape.circle,
+            ),
+          ),
+          const SizedBox(width: 8),
+          if (vehicles.isEmpty)
+            const Expanded(
+              child: Text(
+                'No available vehicles in your area right now',
+                style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: ManipurTheme.muted),
+              ),
+            )
+          else ...[
+            Text(
+              '${vehicles.length} available nearby',
+              style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w700, color: ManipurTheme.ink),
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                child: Row(
+                  children: counts.entries.map((entry) {
+                    final cat = entry.key;
+                    final count = entry.value;
+                    final eta = minEta[cat] ?? 1;
+                    final color = nearbyVehicleColor(cat);
+                    final label = NearbyVehicleModel(
+                      id: '',
+                      vehicleCategory: cat,
+                      lat: 0,
+                      lng: 0,
+                      distanceM: 0,
+                      etaMin: eta,
+                    ).shortLabel;
+                    return Container(
+                      margin: const EdgeInsets.only(right: 6),
+                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                      decoration: BoxDecoration(
+                        color: color.withValues(alpha: 0.10),
+                        borderRadius: BorderRadius.circular(999),
+                        border: Border.all(color: color.withValues(alpha: 0.28)),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(nearbyVehicleIcon(cat), size: 14, color: color),
+                          const SizedBox(width: 4),
+                          Text(
+                            '$count $label • ~${eta}m',
+                            style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700, color: color),
+                          ),
+                        ],
+                      ),
+                    );
+                  }).toList(),
+                ),
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+class _DestinationSearchSheet extends StatefulWidget {
+  final ManipurApiClient api;
+  final List<LandmarkModel> landmarks;
+  final bool isMeitei;
+  final bool googlePlacesEnabled;
+  final bool osmSearchEnabled;
+  final VoidCallback onPickOnMap;
+
+  const _DestinationSearchSheet({
+    required this.api,
+    required this.landmarks,
+    required this.isMeitei,
+    this.googlePlacesEnabled = false,
+    this.osmSearchEnabled = false,
+    required this.onPickOnMap,
+  });
+
+  @override
+  State<_DestinationSearchSheet> createState() => _DestinationSearchSheetState();
+}
+
+class _DestinationSearchSheetState extends State<_DestinationSearchSheet> {
+  final _searchCtrl = TextEditingController();
+  Timer? _debounce;
+  late List<LandmarkModel> _results;
+  bool _searching = false;
+  String? _searchError;
+
+  @override
+  void initState() {
+    super.initState();
+    _results = widget.landmarks;
+  }
+
+  @override
+  void dispose() {
+    _debounce?.cancel();
+    _searchCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _runRemoteSearch(String q) async {
+    try {
+      final remote = await widget.api.searchLandmarks(q);
+      if (!mounted || _searchCtrl.text.trim() != q) return;
+      setState(() {
+        _results = remote;
+        _searching = false;
+        _searchError = null;
+      });
+    } catch (e) {
+      if (!mounted || _searchCtrl.text.trim() != q) return;
+      setState(() {
+        _searching = false;
+        _searchError = 'Search failed: $e';
+      });
+    }
+  }
+
+  void _onQueryChanged(String raw) {
+    final q = raw.trim();
+    if (q.isEmpty) {
+      _debounce?.cancel();
+      setState(() {
+        _results = widget.landmarks;
+        _searching = false;
+        _searchError = null;
+      });
+      return;
+    }
+    final lower = q.toLowerCase();
+    setState(() {
+      _results = widget.landmarks
+          .where((l) =>
+              l.primaryName.toLowerCase().contains(lower) ||
+              l.locality.toLowerCase().contains(lower) ||
+              l.nameMni.toLowerCase().contains(lower))
+          .toList();
+      _searching = true;
+      _searchError = null;
+    });
+    _debounce?.cancel();
+    _debounce = Timer(const Duration(milliseconds: 350), () => _runRemoteSearch(q));
+  }
+
+  void _onSubmit(String raw) {
+    final q = raw.trim();
+    if (q.isEmpty) return;
+    _debounce?.cancel();
+    setState(() {
+      _searching = true;
+      _searchError = null;
+    });
+    unawaited(_runRemoteSearch(q));
+  }
+
+  IconData _categoryIcon(String? category) {
+    switch (category) {
+      case 'HOSPITAL':
+        return Icons.local_hospital_rounded;
+      case 'MARKET':
+        return Icons.storefront_rounded;
+      case 'AIRPORT':
+        return Icons.flight_rounded;
+      case 'SCHOOL':
+        return Icons.school_rounded;
+      case 'GOVT':
+        return Icons.account_balance_rounded;
+      case 'HOTEL':
+        return Icons.hotel_rounded;
+      case 'TRANSIT':
+        return Icons.directions_bus_rounded;
+      case 'JUNCTION':
+        return Icons.alt_route_rounded;
+      case 'GOOGLE_PLACE':
+        return Icons.place_rounded;
+      case 'VILLAGE':
+        return Icons.holiday_village_rounded;
+      case 'OSM_PLACE':
+        return Icons.map_rounded;
+      default:
+        return Icons.location_on_rounded;
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final bottomInset = MediaQuery.of(context).viewInsets.bottom;
+    return Padding(
+      padding: EdgeInsets.fromLTRB(16, 12, 16, bottomInset + 16),
+      child: SizedBox(
+        height: 480,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Center(
+              child: Container(
+                width: 40,
+                height: 4,
+                decoration: BoxDecoration(
+                  color: ManipurTheme.border,
+                  borderRadius: BorderRadius.circular(999),
+                ),
+              ),
+            ),
+            const SizedBox(height: 14),
+            Row(
+              children: [
+                const Expanded(
+                  child: Text(
+                    'Search drop location',
+                    style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800, color: ManipurTheme.ink),
+                  ),
+                ),
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                  decoration: BoxDecoration(
+                    color: (widget.googlePlacesEnabled || widget.osmSearchEnabled)
+                        ? ManipurTheme.okBg
+                        : ManipurTheme.surfaceSoft,
+                    borderRadius: BorderRadius.circular(999),
+                  ),
+                  child: Text(
+                    widget.googlePlacesEnabled
+                        ? 'Google + ${widget.landmarks.length} places'
+                        : widget.osmSearchEnabled
+                            ? 'Free live + ${widget.landmarks.length}'
+                            : '${widget.landmarks.length} places',
+                    style: TextStyle(
+                      fontSize: 11,
+                      fontWeight: FontWeight.w700,
+                      color: (widget.googlePlacesEnabled || widget.osmSearchEnabled)
+                          ? ManipurTheme.okGreen
+                          : ManipurTheme.primaryBlue,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: _searchCtrl,
+              autofocus: true,
+              textInputAction: TextInputAction.search,
+              onChanged: _onQueryChanged,
+              onSubmitted: _onSubmit,
+              decoration: InputDecoration(
+                hintText: 'Search landmark, village, or locality…',
+                prefixIcon: const Icon(Icons.search_rounded, color: ManipurTheme.primaryBlue),
+                suffixIcon: _searchCtrl.text.isNotEmpty
+                    ? IconButton(
+                        icon: const Icon(Icons.close_rounded, size: 18),
+                        onPressed: () {
+                          _searchCtrl.clear();
+                          _onQueryChanged('');
+                        },
+                      )
+                    : null,
+                fillColor: ManipurTheme.surfaceSoft,
+                enabledBorder: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(14),
+                  borderSide: const BorderSide(color: ManipurTheme.primaryBlue, width: 1.4),
+                ),
+                focusedBorder: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(14),
+                  borderSide: const BorderSide(color: ManipurTheme.primaryBlue, width: 1.8),
+                ),
+              ),
+            ),
+            const SizedBox(height: 10),
+            OutlinedButton.icon(
+              onPressed: widget.onPickOnMap,
+              icon: const Icon(Icons.map_rounded, size: 18),
+              label: const Text('Set destination on full map'),
+            ),
+            const SizedBox(height: 8),
+            if (_searching)
+              const LinearProgressIndicator(minHeight: 2),
+            if (_searchError != null)
+              Padding(
+                padding: const EdgeInsets.only(top: 6),
+                child: Text(
+                  _searchError!,
+                  style: const TextStyle(color: ManipurTheme.danger, fontSize: 12.5, fontWeight: FontWeight.w600),
+                ),
+              ),
+            Expanded(
+              child: _results.isEmpty
+                  ? Center(
+                      child: _searching
+                          ? const Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                SizedBox(
+                                  width: 16,
+                                  height: 16,
+                                  child: CircularProgressIndicator(strokeWidth: 2),
+                                ),
+                                SizedBox(width: 10),
+                                Text(
+                                  'Searching locations…',
+                                  style: TextStyle(color: ManipurTheme.muted, fontSize: 13.5),
+                                ),
+                              ],
+                            )
+                          : const Text(
+                              'No matching locations found.\nTry a shorter name or adjust on the full map.',
+                              textAlign: TextAlign.center,
+                              style: TextStyle(color: ManipurTheme.muted, fontSize: 13.5),
+                            ),
+                    )
+                  : ListView.separated(
+                      itemCount: _results.length,
+                      separatorBuilder: (_, __) => const Divider(height: 1),
+                      itemBuilder: (_, idx) {
+                        final lm = _results[idx];
+                        final isGoogle = lm.source == 'google' || lm.id.startsWith('gplace:');
+                        final isOsm = lm.source == 'osm' || lm.id.startsWith('osm:');
+                        final isExternal = isGoogle || isOsm;
+                        return ListTile(
+                          contentPadding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+                          leading: Container(
+                            width: 38,
+                            height: 38,
+                            decoration: BoxDecoration(
+                              color: isGoogle
+                                  ? const Color(0xFFFEF3C7)
+                                  : isOsm
+                                      ? ManipurTheme.okBg
+                                      : ManipurTheme.surfaceSoft,
+                              shape: BoxShape.circle,
+                            ),
+                            child: Icon(
+                              _categoryIcon(lm.category),
+                              color: isGoogle
+                                  ? const Color(0xFFB45309)
+                                  : isOsm
+                                      ? ManipurTheme.okGreen
+                                      : ManipurTheme.primaryBlue,
+                              size: 20,
+                            ),
+                          ),
+                          title: Row(
+                            children: [
+                              Expanded(
+                                child: Text(
+                                  isExternal ? lm.primaryName : lm.displayName(widget.isMeitei),
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 14, color: ManipurTheme.ink),
+                                ),
+                              ),
+                              if (isGoogle)
+                                Container(
+                                  margin: const EdgeInsets.only(left: 6),
+                                  padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                                  decoration: BoxDecoration(
+                                    color: const Color(0xFFFEF3C7),
+                                    borderRadius: BorderRadius.circular(6),
+                                  ),
+                                  child: const Text(
+                                    'Google',
+                                    style: TextStyle(fontSize: 10, fontWeight: FontWeight.w700, color: Color(0xFFB45309)),
+                                  ),
+                                )
+                              else if (isOsm)
+                                Container(
+                                  margin: const EdgeInsets.only(left: 6),
+                                  padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                                  decoration: BoxDecoration(
+                                    color: ManipurTheme.okBg,
+                                    borderRadius: BorderRadius.circular(6),
+                                  ),
+                                  child: const Text(
+                                    'OSM',
+                                    style: TextStyle(fontSize: 10, fontWeight: FontWeight.w700, color: ManipurTheme.okGreen),
+                                  ),
+                                ),
+                            ],
+                          ),
+                          subtitle: lm.locality.isNotEmpty
+                              ? Text(lm.locality, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 12, color: ManipurTheme.muted))
+                              : null,
+                          onTap: () => Navigator.of(context).pop(lm),
+                        );
+                      },
+                    ),
+            ),
           ],
         ),
       ),

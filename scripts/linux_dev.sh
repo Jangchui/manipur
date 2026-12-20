@@ -148,7 +148,7 @@ for APP in "${APPS[@]}"; do
   fi
 done
 
-# 3. Lightweight hot-reload watcher for selected app(s) & flutter-core
+# 3. Lightweight debounced hot-reload watcher for selected app(s) & flutter-core
 python3 - "$ROOT" "${APPS[@]}" <<'PY' &
 import os, signal, sys, time
 from pathlib import Path
@@ -158,32 +158,57 @@ apps = sys.argv[2:]
 core_dir = root / "packages" / "flutter-core" / "lib"
 
 def snap(d: Path):
-    return {str(p): p.stat().st_mtime for p in d.rglob("*.dart")} if d.exists() else {}
+    if not d.exists():
+        return {}
+    return {
+        str(p): p.stat().st_mtime_ns
+        for p in d.rglob("*.dart")
+        if not p.name.startswith(".")
+    }
+
+last_reload = {}
 
 def reload_app(app: str):
+    now = time.monotonic()
+    if now - last_reload.get(app, 0.0) < 0.8:
+        return
     pf = Path(f"/tmp/flutter_linux_{app}.pid")
     if pf.exists():
         try:
             pid = int(pf.read_text().strip())
             os.kill(pid, signal.SIGUSR1)
+            last_reload[app] = now
             print(f"[LIVE HOT-RELOAD] Reloaded {app}-app (linux)!", flush=True)
         except Exception:
             pass
 
 last_core = snap(core_dir)
 last_apps = {a: snap(root / "apps" / f"{a}-app" / "lib") for a in apps}
+pending_apps = set()
+pending_since = 0.0
 
 while True:
-    time.sleep(0.5)
+    time.sleep(0.25)
+    changed = False
     cur_core = snap(core_dir)
     if cur_core != last_core:
         last_core = cur_core
-        for a in apps:
-            reload_app(a)
+        pending_apps.update(apps)
+        changed = True
     for a in apps:
         cur_a = snap(root / "apps" / f"{a}-app" / "lib")
         if cur_a != last_apps[a]:
             last_apps[a] = cur_a
+            pending_apps.add(a)
+            changed = True
+    if changed:
+        pending_since = time.monotonic()
+    elif pending_apps and (time.monotonic() - pending_since >= 0.35):
+        to_reload = sorted(pending_apps)
+        pending_apps.clear()
+        for idx, a in enumerate(to_reload):
+            if idx > 0:
+                time.sleep(0.35)  # Stagger compilers to reduce CPU/RAM spikes
             reload_app(a)
 PY
 BG_PIDS+=($!)

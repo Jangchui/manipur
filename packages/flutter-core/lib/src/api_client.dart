@@ -129,6 +129,21 @@ class ManipurApiClient {
   Future<Map<String, dynamic>> reverseGeocode(double lat, double lng) =>
       _request('GET', '/api/v1/locations/reverse?lat=$lat&lng=$lng');
 
+  Future<List<NearbyVehicleModel>> getNearbyVehicles({
+    required double lat,
+    required double lng,
+    int radiusM = 8000,
+  }) async {
+    final data = await _request(
+      'GET',
+      '/api/v1/providers/nearby?lat=$lat&lng=$lng&radiusM=$radiusM',
+    );
+    final list = data['vehicles'] as List<dynamic>;
+    return list
+        .map((e) => NearbyVehicleModel.fromJson(e as Map<String, dynamic>))
+        .toList();
+  }
+
   Future<List<FareQuoteModel>> getRideQuotes({
     String? pickupLandmarkId,
     String? dropLandmarkId,
@@ -235,6 +250,8 @@ class ManipurApiClient {
               'pickupTip': l.pickupTip,
               'lat': l.lat,
               'lng': l.lng,
+              if (l.category != null) 'category': l.category,
+              if (l.source != null) 'source': l.source,
             })
         .toList();
     await prefs.setString('cached_landmarks', jsonEncode(payload));

@@ -19,10 +19,483 @@ import time
 from collections import deque
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, urlencode, urlparse
+from urllib.request import Request as UrlRequest, urlopen as url_open
 
 import config
 import db
+
+
+# ---------------------------------------------------------------------------
+# Provider-agnostic GeoAdapter (Local Manipur landmarks first + Google Maps)
+# ---------------------------------------------------------------------------
+
+_GEO_CACHE_TTL_SEC = 300.0
+
+
+def _google_geo_active() -> bool:
+    return getattr(config, "GEO_PROVIDER", "auto") != "local" and bool(
+        getattr(config, "GOOGLE_MAPS_API_KEY", "")
+    )
+
+
+def _google_http_get_json(url: str) -> dict | None:
+    try:
+        req = UrlRequest(url, headers={"User-Agent": "ManipurSuperApp/1.0"})
+        timeout = float(getattr(config, "GOOGLE_GEO_TIMEOUT_S", 4.0))
+        with url_open(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except Exception:
+        return None
+
+
+def _google_places_search(query: str, store: dict) -> list[dict]:
+    if not _google_geo_active() or len(query.strip()) < 2:
+        return []
+    key = query.strip().lower()
+    now_m = time.monotonic()
+    with store["lock"]:
+        cache = store.setdefault("geoSearchCache", {})
+        cached = cache.get(key)
+        if cached and now_m - cached["ts"] < _GEO_CACHE_TTL_SEC:
+            return list(cached["items"])
+
+    params = urlencode({
+        "query": f"{query.strip()}, Manipur, India",
+        "location": f"{config.IMPHAL_CENTER_LAT},{config.IMPHAL_CENTER_LNG}",
+        "radius": str(config.GOOGLE_GEO_RADIUS_M),
+        "region": "in",
+        "key": config.GOOGLE_MAPS_API_KEY,
+    })
+    payload = _google_http_get_json(
+        f"https://maps.googleapis.com/maps/api/place/textsearch/json?{params}"
+    )
+    if not payload or payload.get("status") not in ("OK", "ZERO_RESULTS"):
+        return []
+
+    items = []
+    for place in (payload.get("results") or [])[:8]:
+        loc = ((place.get("geometry") or {}).get("location") or {})
+        lat = loc.get("lat")
+        lng = loc.get("lng")
+        name = (place.get("name") or "").strip()
+        pid = (place.get("place_id") or "").strip()
+        if lat is None or lng is None or not name or not pid:
+            continue
+        addr = (place.get("formatted_address") or "").strip()
+        items.append({
+            "id": f"gplace:{pid}",
+            "locality": addr,
+            "primaryName": name,
+            "nameMni": name,
+            "altSpellings": [],
+            "pickupTip": "",
+            "lat": float(lat),
+            "lng": float(lng),
+            "category": "GOOGLE_PLACE",
+            "source": "google",
+            "placeId": pid,
+        })
+
+    with store["lock"]:
+        cache = store.setdefault("geoSearchCache", {})
+        if len(cache) > 200:
+            cache.clear()
+        cache[key] = {"ts": now_m, "items": items}
+    return list(items)
+
+
+def _google_reverse_geocode(lat: float, lng: float, store: dict) -> dict | None:
+    if not _google_geo_active():
+        return None
+    ckey = f"{round(lat, 5)},{round(lng, 5)}"
+    now_m = time.monotonic()
+    with store["lock"]:
+        cache = store.setdefault("geoReverseCache", {})
+        cached = cache.get(ckey)
+        if cached and now_m - cached["ts"] < _GEO_CACHE_TTL_SEC:
+            return dict(cached["data"])
+
+    params = urlencode({
+        "latlng": f"{lat},{lng}",
+        "region": "in",
+        "key": config.GOOGLE_MAPS_API_KEY,
+    })
+    payload = _google_http_get_json(
+        f"https://maps.googleapis.com/maps/api/geocode/json?{params}"
+    )
+    if not payload or payload.get("status") != "OK":
+        return None
+    results = payload.get("results") or []
+    if not results:
+        return None
+    top = results[0]
+    formatted = (top.get("formatted_address") or "").strip()
+    if not formatted:
+        return None
+    # Pick a concise locality/neighborhood name when available
+    locality = ""
+    for comp in top.get("address_components") or []:
+        types = comp.get("types") or []
+        if "sublocality" in types or "neighborhood" in types or "locality" in types:
+            locality = comp.get("long_name") or ""
+            break
+    data = {
+        "label": formatted.replace(", India", ""),
+        "locality": locality,
+        "source": "google",
+        "placeId": top.get("place_id"),
+    }
+    with store["lock"]:
+        cache = store.setdefault("geoReverseCache", {})
+        if len(cache) > 300:
+            cache.clear()
+        cache[ckey] = {"ts": now_m, "data": data}
+    return dict(data)
+
+
+def _osm_geo_active() -> bool:
+    return getattr(config, "GEO_PROVIDER", "auto") != "local" and bool(
+        getattr(config, "OSM_NOMINATIM_ENABLED", True)
+    )
+
+
+def _osm_http_get_json(url: str):
+    try:
+        ua = getattr(config, "OSM_NOMINATIM_USER_AGENT", "ManipurSuperApp/1.0 (+local-dev)")
+        req = UrlRequest(url, headers={"User-Agent": ua, "Accept-Language": "en"})
+        timeout = float(getattr(config, "GOOGLE_GEO_TIMEOUT_S", 4.0))
+        with url_open(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except Exception:
+        return None
+
+
+def _osm_allow_live_call(store: dict) -> bool:
+    now_m = time.monotonic()
+    with store["lock"]:
+        last = store.get("lastOsmCallMono", 0.0)
+        if now_m - last < 1.0:
+            return False
+        store["lastOsmCallMono"] = now_m
+        return True
+
+
+def _geo_db_cache_get(conn: sqlite3.Connection, cache_key: str):
+    try:
+        row = conn.execute(
+            "SELECT payload_json FROM geo_cache WHERE cache_key=?",
+            (cache_key,),
+        ).fetchone()
+        if row:
+            return json.loads(row["payload_json"])
+    except Exception:
+        return None
+    return None
+
+
+def _geo_db_cache_put(conn: sqlite3.Connection, cache_key: str, kind: str, payload) -> None:
+    try:
+        conn.execute(
+            """INSERT OR REPLACE INTO geo_cache (cache_key, kind, payload_json, updated_at)
+               VALUES (?, ?, ?, ?)""",
+            (cache_key, kind, json.dumps(payload, ensure_ascii=False), db.utc_now_iso()),
+        )
+    except Exception:
+        pass
+
+
+def _photon_search(query: str, store: dict, conn: sqlite3.Connection | None = None) -> list[dict]:
+    """Fuzzy, diacritic-tolerant OSM search via Komoot Photon scoped to Manipur."""
+    clean_q = query.strip()
+    if not _osm_geo_active() or len(clean_q) < 3:
+        return []
+    key = clean_q.lower()
+    now_m = time.monotonic()
+    with store["lock"]:
+        cache = store.setdefault("photonSearchCache", {})
+        cached = cache.get(key)
+        if cached and now_m - cached["ts"] < _GEO_CACHE_TTL_SEC:
+            return list(cached["items"])
+
+    if conn is not None:
+        persisted = _geo_db_cache_get(conn, f"photon_s:{key}")
+        if isinstance(persisted, list) and persisted:
+            with store["lock"]:
+                store.setdefault("photonSearchCache", {})[key] = {"ts": now_m, "items": persisted}
+            return list(persisted)
+
+    # Strip trailing qualifiers (e.g. "nagacheng village" -> "nagacheng") so
+    # Photon matches exact village names like "Nagajeng" in one request.
+    normalized_q = re.sub(
+        r"\s+(village|leikai|colony|town)$", "", clean_q, flags=re.IGNORECASE
+    ).strip()
+    q_for_photon = normalized_q if len(normalized_q) >= 3 else clean_q
+
+    # Photon bbox order is minLon,minLat,maxLon,maxLat (Manipur state bounds)
+    params = urlencode({
+        "q": q_for_photon,
+        "bbox": "92.95,23.80,94.80,25.70",
+        "lat": str(config.IMPHAL_CENTER_LAT),
+        "lon": str(config.IMPHAL_CENTER_LNG),
+        "limit": "8",
+        "lang": "en",
+    })
+    payload = _osm_http_get_json(f"https://photon.komoot.io/api/?{params}")
+    if not isinstance(payload, dict):
+        return []
+
+    items = []
+    for feat in (payload.get("features") or [])[:8]:
+        geom = feat.get("geometry") or {}
+        coords = geom.get("coordinates") or []
+        props = feat.get("properties") or {}
+        if len(coords) < 2:
+            continue
+        try:
+            lng = float(coords[0])
+            lat = float(coords[1])
+        except (TypeError, ValueError):
+            continue
+        name = str(props.get("name") or "").strip()
+        if not name:
+            continue
+        state = str(props.get("state") or "").strip()
+        if state and "manipur" not in state.lower():
+            continue
+        parts = []
+        seen_parts = {name.lower()}
+        for field in ("district", "county", "city", "state"):
+            val = str(props.get(field) or "").strip()
+            if not val:
+                continue
+            for seg in (s.strip() for s in val.split(",")):
+                if seg and seg.lower() not in seen_parts:
+                    parts.append(seg)
+                    seen_parts.add(seg.lower())
+        locality = ", ".join(parts)
+        osm_type = str(props.get("osm_type") or "N")
+        osm_id = str(props.get("osm_id") or "")
+        if not osm_id:
+            continue
+        oval = str(props.get("osm_value") or "").lower()
+        cat = "VILLAGE" if oval in ("village", "hamlet", "suburb", "town", "neighbourhood") else "OSM_PLACE"
+        items.append({
+            "id": f"osm:{osm_type}:{osm_id}",
+            "locality": locality,
+            "primaryName": name,
+            "nameMni": name,
+            "altSpellings": [],
+            "pickupTip": "",
+            "lat": lat,
+            "lng": lng,
+            "category": cat,
+            "source": "osm",
+        })
+
+    if items and conn is not None:
+        _geo_db_cache_put(conn, f"photon_s:{key}", "SEARCH", items)
+    with store["lock"]:
+        cache = store.setdefault("photonSearchCache", {})
+        if len(cache) > 250:
+            cache.clear()
+        cache[key] = {"ts": now_m, "items": items}
+    return list(items)
+
+
+def _photon_reverse_geocode(lat: float, lng: float, store: dict, conn: sqlite3.Connection | None = None) -> dict | None:
+    if not _osm_geo_active():
+        return None
+    ckey = f"{round(lat, 5)},{round(lng, 5)}"
+    now_m = time.monotonic()
+    with store["lock"]:
+        cache = store.setdefault("photonReverseCache", {})
+        cached = cache.get(ckey)
+        if cached and now_m - cached["ts"] < _GEO_CACHE_TTL_SEC:
+            return dict(cached["data"])
+
+    if conn is not None:
+        persisted = _geo_db_cache_get(conn, f"photon_r:{ckey}")
+        if isinstance(persisted, dict) and persisted.get("label"):
+            with store["lock"]:
+                store.setdefault("photonReverseCache", {})[ckey] = {"ts": now_m, "data": persisted}
+            return dict(persisted)
+
+    params = urlencode({"lat": f"{lat:.6f}", "lon": f"{lng:.6f}", "lang": "en"})
+    payload = _osm_http_get_json(f"https://photon.komoot.io/reverse?{params}")
+    if not isinstance(payload, dict):
+        return None
+    feats = payload.get("features") or []
+    if not feats:
+        return None
+    props = feats[0].get("properties") or {}
+    name = str(props.get("name") or "").strip()
+    street = str(props.get("street") or "").strip()
+    locality = str(props.get("district") or props.get("city") or props.get("county") or "").strip()
+    if name and locality and name.lower() != locality.lower():
+        label = f"{name}, {locality}"
+    elif street and locality and street.lower() != locality.lower():
+        label = f"{street}, {locality}"
+    elif name:
+        label = name
+    elif locality:
+        label = locality
+    else:
+        return None
+    data = {"label": label, "locality": locality or name, "source": "osm"}
+    if conn is not None:
+        _geo_db_cache_put(conn, f"photon_r:{ckey}", "REVERSE", data)
+    with store["lock"]:
+        cache = store.setdefault("photonReverseCache", {})
+        if len(cache) > 300:
+            cache.clear()
+        cache[ckey] = {"ts": now_m, "data": data}
+    return dict(data)
+
+
+def _osm_nominatim_search(query: str, store: dict) -> list[dict]:
+    clean_q = query.strip()
+    if not _osm_geo_active() or len(clean_q) < 3:
+        return []
+    key = clean_q.lower()
+    now_m = time.monotonic()
+    with store["lock"]:
+        cache = store.setdefault("osmSearchCache", {})
+        cached = cache.get(key)
+        if cached and now_m - cached["ts"] < _GEO_CACHE_TTL_SEC:
+            return list(cached["items"])
+
+    if not _osm_allow_live_call(store):
+        return []
+
+    def _run_osm_query(qtext: str) -> list:
+        full_q = qtext if "manipur" in qtext.lower() else f"{qtext}, Manipur, India"
+        params = urlencode({
+            "q": full_q,
+            "format": "jsonv2",
+            "addressdetails": "1",
+            "limit": "8",
+            "countrycodes": "in",
+            "viewbox": getattr(config, "OSM_VIEWBOX_MANIPUR", "92.95,25.70,94.80,23.80"),
+            "bounded": "0",
+        })
+        res = _osm_http_get_json(f"https://nominatim.openstreetmap.org/search?{params}")
+        return res if isinstance(res, list) else []
+
+    # Strip trailing generic qualifiers (e.g. "nagacheng village" -> "nagacheng")
+    # so a single Nominatim query matches both "Nagacheng" and "Nagacheng Village".
+    normalized_q = re.sub(
+        r"\s+(village|leikai|colony)$", "", clean_q, flags=re.IGNORECASE
+    ).strip()
+    query_for_osm = normalized_q if len(normalized_q) >= 3 else clean_q
+    raw_results = _run_osm_query(query_for_osm)
+
+    items = []
+    for place in raw_results[:8]:
+        try:
+            lat = float(place["lat"])
+            lng = float(place["lon"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        display = (place.get("display_name") or "").strip()
+        short_name = (place.get("name") or "").strip()
+        if not short_name and display:
+            short_name = display.split(",")[0].strip()
+        if not short_name:
+            continue
+        # Trim trailing ", India" for cleaner subtitle
+        locality = display
+        if locality.lower().startswith(short_name.lower() + ","):
+            locality = locality[len(short_name) + 1:].strip()
+        locality = re.sub(r",\s*India$", "", locality).strip()
+        osm_type = str(place.get("osm_type") or "n")
+        osm_id = str(place.get("osm_id") or place.get("place_id") or "")
+        if not osm_id:
+            continue
+        ptype = str(place.get("type") or "").lower()
+        cat = "VILLAGE" if ptype in ("village", "hamlet", "suburb") else "OSM_PLACE"
+        items.append({
+            "id": f"osm:{osm_type}:{osm_id}",
+            "locality": locality,
+            "primaryName": short_name,
+            "nameMni": short_name,
+            "altSpellings": [],
+            "pickupTip": "",
+            "lat": lat,
+            "lng": lng,
+            "category": cat,
+            "source": "osm",
+        })
+
+    # Prefer Manipur results first when global fallback hits outside state
+    items.sort(key=lambda x: 0 if "manipur" in x["locality"].lower() else 1)
+
+    with store["lock"]:
+        cache = store.setdefault("osmSearchCache", {})
+        if len(cache) > 250:
+            cache.clear()
+        cache[key] = {"ts": now_m, "items": items}
+    return list(items)
+
+
+def _osm_reverse_geocode(lat: float, lng: float, store: dict) -> dict | None:
+    if not _osm_geo_active():
+        return None
+    ckey = f"{round(lat, 5)},{round(lng, 5)}"
+    now_m = time.monotonic()
+    with store["lock"]:
+        cache = store.setdefault("osmReverseCache", {})
+        cached = cache.get(ckey)
+        if cached and now_m - cached["ts"] < _GEO_CACHE_TTL_SEC:
+            return dict(cached["data"])
+
+    if not _osm_allow_live_call(store):
+        return None
+
+    params = urlencode({
+        "lat": f"{lat:.6f}",
+        "lon": f"{lng:.6f}",
+        "format": "jsonv2",
+        "addressdetails": "1",
+        "zoom": "16",
+    })
+    payload = _osm_http_get_json(f"https://nominatim.openstreetmap.org/reverse?{params}")
+    if not isinstance(payload, dict):
+        return None
+    display = (payload.get("display_name") or "").strip()
+    if not display:
+        return None
+    addr = payload.get("address") or {}
+    locality = (
+        addr.get("village")
+        or addr.get("hamlet")
+        or addr.get("suburb")
+        or addr.get("neighbourhood")
+        or addr.get("town")
+        or addr.get("city")
+        or ""
+    )
+    name = (payload.get("name") or "").strip()
+    road = (addr.get("road") or "").strip()
+    if name and locality and name.lower() != locality.lower():
+        label = f"{name}, {locality}"
+    elif road and locality:
+        label = f"{road}, {locality}"
+    elif locality:
+        label = locality
+    else:
+        label = re.sub(r",\s*India$", "", display).strip()
+    data = {
+        "label": label,
+        "locality": locality,
+        "source": "osm",
+    }
+    with store["lock"]:
+        cache = store.setdefault("osmReverseCache", {})
+        if len(cache) > 300:
+            cache.clear()
+        cache[ckey] = {"ts": now_m, "data": data}
+    return dict(data)
 
 
 # ---------------------------------------------------------------------------
@@ -686,6 +1159,15 @@ def _handle_request_inner(method: str, path: str, qs: dict, headers: dict, raw_b
         if method == "GET" and path == "/api/v1/config/bootstrap":
             flags = get_flags(conn)
             zone = dict(conn.execute("SELECT * FROM service_zones WHERE code='IMPHAL_CORE'").fetchone())
+            lm_count = conn.execute("SELECT COUNT(*) FROM landmarks").fetchone()[0]
+            google_on = _google_geo_active()
+            osm_on = _osm_geo_active()
+            provider = (
+                "google+osm+local" if (google_on and osm_on)
+                else "google+local" if google_on
+                else "osm+local" if osm_on
+                else "local"
+            )
             return ok({
                 "appName": config.APP_NAME,
                 "appVersion": config.APP_VERSION,
@@ -696,6 +1178,12 @@ def _handle_request_inner(method: str, path: str, qs: dict, headers: dict, raw_b
                 ],
                 "featureFlags": flags,
                 "zone": zone,
+                "geo": {
+                    "provider": provider,
+                    "googlePlacesEnabled": google_on,
+                    "osmSearchEnabled": osm_on,
+                    "landmarkCount": lm_count,
+                },
                 "commissionBps": config.COMMISSION_BPS,
                 "gst9_5Bps": config.GST_9_5_BPS,
             }, reload_info)
@@ -790,12 +1278,15 @@ def _handle_request_inner(method: str, path: str, qs: dict, headers: dict, raw_b
 
         if method == "GET" and path == "/api/v1/locations/search":
             q = (qs.get("q", [""])[0] or "").strip().lower()
+            raw_tokens = [t for t in re.split(r"[\s,]+", q) if t]
+            qualifiers = {"village", "bazar", "bazaar", "market", "leikai", "colony", "town", "road", "manipur", "india"}
+            core_tokens = [t for t in raw_tokens if t not in qualifiers] or raw_tokens
             rows = conn.execute("SELECT * FROM landmarks ORDER BY primary_name").fetchall()
             matches = []
             for r in rows:
                 alts = json.loads(r["alt_spellings"])
                 hay = f"{r['primary_name']} {r['locality']} {r['name_mni']} {' '.join(alts)}".lower()
-                if not q or q in hay:
+                if not q or q in hay or all(tok in hay for tok in core_tokens):
                     matches.append({
                         "id": r["id"],
                         "locality": r["locality"],
@@ -806,8 +1297,49 @@ def _handle_request_inner(method: str, path: str, qs: dict, headers: dict, raw_b
                         "lat": r["lat"],
                         "lng": r["lng"],
                         "category": r["category"],
+                        "source": "local",
                     })
-            return ok({"landmarks": matches, "count": len(matches)}, reload_info)
+            google_used = False
+            osm_used = False
+            seen_names = {m["primaryName"].lower() for m in matches}
+
+            def _merge_external(items: list[dict]) -> bool:
+                added = False
+                for g in items:
+                    gname = g["primaryName"].lower()
+                    is_dup = gname in seen_names or any(
+                        straight_distance_m(g["lat"], g["lng"], m["lat"], m["lng"]) <= 50
+                        for m in matches
+                    )
+                    if not is_dup:
+                        matches.append(g)
+                        seen_names.add(gname)
+                        added = True
+                return added
+
+            if q and len(q) >= 2 and _google_geo_active():
+                if _merge_external(_google_places_search(q, store)):
+                    google_used = True
+            if q and len(q) >= 3 and len(matches) < 8 and _osm_geo_active():
+                photon_items = _photon_search(q, store, conn)
+                if _merge_external(photon_items):
+                    osm_used = True
+                if not photon_items and _merge_external(_osm_nominatim_search(q, store)):
+                    osm_used = True
+
+            search_provider = (
+                "google+osm+local" if (google_used and osm_used)
+                else "google+local" if google_used
+                else "osm+local" if osm_used
+                else "local"
+            )
+            return ok({
+                "landmarks": matches,
+                "count": len(matches),
+                "provider": search_provider,
+                "googlePlacesEnabled": _google_geo_active(),
+                "osmSearchEnabled": _osm_geo_active(),
+            }, reload_info)
 
         if method == "GET" and path == "/api/v1/locations/reverse":
             raw_lat = (qs.get("lat", [None])[0])
@@ -830,18 +1362,46 @@ def _handle_request_inner(method: str, path: str, qs: dict, headers: dict, raw_b
                     nearest = r
 
             snapped = nearest is not None and nearest_dist is not None and nearest_dist <= 400
-            if nearest is not None and nearest_dist is not None and nearest_dist <= 1500:
-                label = f"{nearest['primary_name']}" if nearest_dist <= 120 else f"Near {nearest['primary_name']} ({nearest_dist} m)"
-                label_mni = f"{nearest['name_mni']}" if nearest_dist <= 120 else f"{nearest['name_mni']} ꯃꯅꯥꯛꯇ ({nearest_dist} m)"
+            provider = "local"
+            if nearest is not None and nearest_dist is not None and nearest_dist <= 120:
+                label = f"{nearest['primary_name']}"
+                label_mni = f"{nearest['name_mni']}"
                 locality = nearest["locality"]
                 pickup_tip = nearest["pickup_tip"]
-                landmark_id = nearest["id"] if snapped else None
+                landmark_id = nearest["id"]
             else:
-                label = f"Pinned location ({lat:.5f}, {lng:.5f})"
-                label_mni = f"ꯄꯤꯟ ꯇꯧꯔꯕ ꯃꯐꯝ ({lat:.5f}, {lng:.5f})"
-                locality = ""
-                pickup_tip = ""
-                landmark_id = None
+                g_rev = _google_reverse_geocode(lat, lng, store)
+                o_rev = (
+                    None
+                    if g_rev
+                    else (_photon_reverse_geocode(lat, lng, store, conn) or _osm_reverse_geocode(lat, lng, store))
+                )
+                if g_rev:
+                    provider = "google"
+                    label = g_rev["label"]
+                    label_mni = g_rev["label"]
+                    locality = g_rev["locality"] or (nearest["locality"] if nearest and nearest_dist and nearest_dist <= 1500 else "")
+                    pickup_tip = nearest["pickup_tip"] if nearest and nearest_dist and nearest_dist <= 1500 else ""
+                    landmark_id = nearest["id"] if snapped else None
+                elif o_rev:
+                    provider = "osm"
+                    label = o_rev["label"]
+                    label_mni = o_rev["label"]
+                    locality = o_rev["locality"] or (nearest["locality"] if nearest and nearest_dist and nearest_dist <= 1500 else "")
+                    pickup_tip = nearest["pickup_tip"] if nearest and nearest_dist and nearest_dist <= 1500 else ""
+                    landmark_id = nearest["id"] if snapped else None
+                elif nearest is not None and nearest_dist is not None and nearest_dist <= 1500:
+                    label = f"Near {nearest['primary_name']} ({nearest_dist} m)"
+                    label_mni = f"{nearest['name_mni']} ꯃꯅꯥꯛꯇ ({nearest_dist} m)"
+                    locality = nearest["locality"]
+                    pickup_tip = nearest["pickup_tip"]
+                    landmark_id = nearest["id"] if snapped else None
+                else:
+                    label = f"Pinned location ({lat:.5f}, {lng:.5f})"
+                    label_mni = f"ꯄꯤꯟ ꯇꯧꯔꯕ ꯃꯐꯝ ({lat:.5f}, {lng:.5f})"
+                    locality = ""
+                    pickup_tip = ""
+                    landmark_id = None
 
             return ok({
                 "lat": round(lat, 6),
@@ -853,6 +1413,7 @@ def _handle_request_inner(method: str, path: str, qs: dict, headers: dict, raw_b
                 "nearestLandmarkId": landmark_id,
                 "distanceM": nearest_dist,
                 "snapped": snapped,
+                "provider": provider,
             }, reload_info)
 
         # ---- Feature-Flagged Phase 6 Services (Food / Parcel) ----
@@ -1271,6 +1832,7 @@ def _handle_request_inner(method: str, path: str, qs: dict, headers: dict, raw_b
             except (TypeError, ValueError):
                 return err("INVALID_PARAMS", "lat, lng, and radiusM must be numeric", 400)
 
+            flags = get_flags(conn)
             rows = conn.execute(
                 """SELECT id, vehicle_category, lat, lng, last_location_at
                    FROM providers
@@ -1280,6 +1842,8 @@ def _handle_request_inner(method: str, path: str, qs: dict, headers: dict, raw_b
             ).fetchall()
             vehicles = []
             for p in rows:
+                if p["vehicle_category"] == "BIKE" and not flags.get("bike_taxi_enabled"):
+                    continue
                 d_m = straight_distance_m(center_lat, center_lng, float(p["lat"]), float(p["lng"]))
                 if d_m <= radius_m:
                     # Opaque hashed ID so no internal provider/PII identifiers leak to riders

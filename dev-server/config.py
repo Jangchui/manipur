@@ -15,6 +15,19 @@ JWT_SECRET = os.environ.get("JWT_SECRET", "change-me-in-production")
 PAYMENT_WEBHOOK_SECRET = os.environ.get("PAYMENT_WEBHOOK_SECRET", "change-me-in-production")
 PAYMENT_GATEWAY = os.environ.get("PAYMENT_GATEWAY", "UNCONFIGURED")
 
+# Provider-agnostic GeoAdapter config (docs/02_SYSTEM_ARCHITECTURE.md, D-20).
+# Set GOOGLE_MAPS_API_KEY to enable live Google Places Text Search & Geocoding
+# on top of the local Imphal/Manipur landmark table.
+GOOGLE_MAPS_API_KEY = os.environ.get("GOOGLE_MAPS_API_KEY", "").strip()
+GEO_PROVIDER = os.environ.get("GEO_PROVIDER", "auto").strip().lower()  # auto | google | local
+IMPHAL_CENTER_LAT = float(os.environ.get("IMPHAL_CENTER_LAT", "24.8074"))
+IMPHAL_CENTER_LNG = float(os.environ.get("IMPHAL_CENTER_LNG", "93.9410"))
+GOOGLE_GEO_RADIUS_M = int(os.environ.get("GOOGLE_GEO_RADIUS_M", "25000"))
+GOOGLE_GEO_TIMEOUT_S = float(os.environ.get("GOOGLE_GEO_TIMEOUT_S", "4.0"))
+OSM_NOMINATIM_ENABLED = os.environ.get("OSM_NOMINATIM_ENABLED", "1") == "1"
+OSM_NOMINATIM_USER_AGENT = os.environ.get("OSM_NOMINATIM_USER_AGENT", "ManipurSuperApp/1.0 (+local-dev)")
+OSM_VIEWBOX_MANIPUR = os.environ.get("OSM_VIEWBOX_MANIPUR", "92.95,25.70,94.80,23.80")
+
 # Regulatory & commercial rules (verified late-2026 baseline)
 # Edit these to live-test quote / ledger math instantly!
 COMMISSION_BPS = 1500          # 15.00% (MVAG 2025 max ceiling on own-vehicle is 2000 = 20%)

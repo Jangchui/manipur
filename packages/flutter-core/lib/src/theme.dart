@@ -54,6 +54,35 @@ class ManipurTheme {
         ),
       );
 
+  /// Reusable circular brand logo backed by `packages/manipur_core/assets/logo.png`.
+  static Widget brandLogo({double size = 76, double padding = 4, bool shadow = true}) =>
+      Container(
+        width: size,
+        height: size,
+        padding: EdgeInsets.all(padding),
+        decoration: BoxDecoration(
+          color: Colors.white,
+          shape: BoxShape.circle,
+          border: Border.all(color: Colors.white.withValues(alpha: 0.85), width: 1.5),
+          boxShadow: shadow
+              ? const [
+                  BoxShadow(color: Color(0x330F2B5B), blurRadius: 14, offset: Offset(0, 6)),
+                ]
+              : const [],
+        ),
+        child: ClipOval(
+          child: Image.asset(
+            'packages/manipur_core/assets/logo.png',
+            fit: BoxFit.contain,
+            errorBuilder: (_, __, ___) => Icon(
+              Icons.directions_car_rounded,
+              size: size * 0.52,
+              color: primaryBlue,
+            ),
+          ),
+        ),
+      );
+
   /// Centers content cleanly on wide desktop windows while filling mobile screens.
   static Widget pageFrame({required Widget child, double maxWidth = 480}) => Center(
         child: ConstrainedBox(
