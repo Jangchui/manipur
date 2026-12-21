@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_map/flutter_map.dart';
 import 'package:latlong2/latlong.dart';
 
+import '../api_client.dart';
 import '../models.dart';
 import '../theme.dart';
 
@@ -104,6 +105,13 @@ class LiveMapCard extends StatefulWidget {
   final int? focusVersion;
   final double? focusLat;
   final double? focusLng;
+  final ManipurApiClient? apiClient;
+  final Future<RoutePathModel?> Function(
+    double pickupLat,
+    double pickupLng,
+    double dropLat,
+    double dropLng,
+  )? routeFetcher;
 
   const LiveMapCard({
     super.key,
@@ -131,6 +139,8 @@ class LiveMapCard extends StatefulWidget {
     this.focusVersion,
     this.focusLat,
     this.focusLng,
+    this.apiClient,
+    this.routeFetcher,
   });
 
   @override
@@ -146,6 +156,144 @@ class _LiveMapCardState extends State<LiveMapCard> {
   List<Marker>? _cachedLandmarkMarkers;
   List<LandmarkModel>? _cachedLandmarksRef;
   bool? _cachedUseCenterPin;
+  Timer? _routeDebounce;
+  RoutePathModel? _activeRoute;
+  String? _activeRouteKey;
+  bool? _routeLoading;
+  int? _routeRequestSeq;
+  Map<String, RoutePathModel>? _routeCache;
+
+  bool get _hasRouteClient =>
+      widget.routeFetcher != null || widget.apiClient != null;
+
+  String _makeRouteKey(double pLat, double pLng, double dLat, double dLng) =>
+      '${pLat.toStringAsFixed(5)},${pLng.toStringAsFixed(5)}->${dLat.toStringAsFixed(5)},${dLng.toStringAsFixed(5)}';
+
+  void _syncRoute({bool fromInit = false}) {
+    if (!_hasRouteClient) {
+      _routeDebounce?.cancel();
+      if (_activeRoute != null || _activeRouteKey != null || _routeLoading == true) {
+        if (fromInit) {
+          _activeRoute = null;
+          _activeRouteKey = null;
+          _routeLoading = false;
+        } else {
+          setState(() {
+            _activeRoute = null;
+            _activeRouteKey = null;
+            _routeLoading = false;
+          });
+        }
+      }
+      return;
+    }
+
+    final pLat = widget.pickupLat;
+    final pLng = widget.pickupLng;
+    final dLat = widget.dropLat;
+    final dLng = widget.dropLng;
+    if (pLat == null || pLng == null || dLat == null || dLng == null) {
+      _routeDebounce?.cancel();
+      _routeRequestSeq = (_routeRequestSeq ?? 0) + 1;
+      if (_activeRoute != null || _activeRouteKey != null || _routeLoading == true) {
+        if (fromInit) {
+          _activeRoute = null;
+          _activeRouteKey = null;
+          _routeLoading = false;
+        } else {
+          setState(() {
+            _activeRoute = null;
+            _activeRouteKey = null;
+            _routeLoading = false;
+          });
+        }
+      }
+      return;
+    }
+
+    final key = _makeRouteKey(pLat, pLng, dLat, dLng);
+    if (key == _activeRouteKey && (_activeRoute != null || _routeLoading == true)) {
+      return;
+    }
+
+    final cache = (_routeCache ??= <String, RoutePathModel>{});
+    final cached = cache[key];
+    if (cached != null) {
+      _routeDebounce?.cancel();
+      _routeRequestSeq = (_routeRequestSeq ?? 0) + 1;
+      if (fromInit) {
+        _activeRoute = cached;
+        _activeRouteKey = key;
+        _routeLoading = false;
+      } else {
+        setState(() {
+          _activeRoute = cached;
+          _activeRouteKey = key;
+          _routeLoading = false;
+        });
+      }
+      return;
+    }
+
+    _routeDebounce?.cancel();
+    final seq = (_routeRequestSeq ?? 0) + 1;
+    _routeRequestSeq = seq;
+    if (fromInit) {
+      _activeRoute = null;
+      _activeRouteKey = key;
+      _routeLoading = true;
+    } else {
+      setState(() {
+        _activeRoute = null;
+        _activeRouteKey = key;
+        _routeLoading = true;
+      });
+    }
+
+    _routeDebounce = Timer(const Duration(milliseconds: 180), () async {
+      if (!mounted || seq != _routeRequestSeq) return;
+      try {
+        final fetcher = widget.routeFetcher;
+        final route = fetcher != null
+            ? await fetcher(pLat, pLng, dLat, dLng)
+            : await widget.apiClient!.getRoadRoute(
+                pickupLat: pLat,
+                pickupLng: pLng,
+                dropLat: dLat,
+                dropLng: dLng,
+              );
+        if (!mounted || seq != _routeRequestSeq) return;
+        if (route != null && route.points.length >= 2) {
+          if (route.isRoadRoute) {
+            final rc = (_routeCache ??= <String, RoutePathModel>{});
+            if (rc.length > 80) rc.clear();
+            rc[key] = route;
+          }
+          setState(() {
+            _activeRoute = route;
+            _routeLoading = false;
+          });
+        } else {
+          setState(() {
+            _activeRoute = null;
+            _routeLoading = false;
+          });
+        }
+      } catch (_) {
+        if (!mounted || seq != _routeRequestSeq) return;
+        setState(() {
+          _activeRoute = null;
+          _routeLoading = false;
+        });
+      }
+    });
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _syncRoute(fromInit: true);
+  }
 
   LatLng _computeCenter() {
     final pts = _allPoints();
@@ -173,6 +321,10 @@ class _LiveMapCardState extends State<LiveMapCard> {
 
   void _fitOrCenter() {
     final pts = _allPoints();
+    final route = _activeRoute;
+    if (route != null && route.isRoadRoute && route.points.length >= 2) {
+      pts.addAll(route.points);
+    }
     if (pts.length >= 2) {
       _mapCtrl.fitCamera(
         CameraFit.bounds(
@@ -190,6 +342,18 @@ class _LiveMapCardState extends State<LiveMapCard> {
   @override
   void didUpdateWidget(covariant LiveMapCard oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.centerPinMode == true && widget.centerPinMode != true) {
+      _centerDebounce?.cancel();
+      _isDraggingMap = false;
+    }
+    if (widget.pickupLat != oldWidget.pickupLat ||
+        widget.pickupLng != oldWidget.pickupLng ||
+        widget.dropLat != oldWidget.dropLat ||
+        widget.dropLng != oldWidget.dropLng ||
+        widget.apiClient != oldWidget.apiClient ||
+        widget.routeFetcher != oldWidget.routeFetcher) {
+      _syncRoute();
+    }
     final nextVersion = widget.focusVersion;
     if (nextVersion != null &&
         nextVersion > 0 &&
@@ -208,6 +372,7 @@ class _LiveMapCardState extends State<LiveMapCard> {
 
   @override
   void dispose() {
+    _routeDebounce?.cancel();
     _centerDebounce?.cancel();
     _mapCtrl.dispose();
     super.dispose();
@@ -374,14 +539,67 @@ class _LiveMapCardState extends State<LiveMapCard> {
         ),
     ];
 
-    final polylines = <Polyline>[
-      if (pickupPt != null && dropPt != null)
-        Polyline(
-          points: [pickupPt, dropPt],
-          strokeWidth: 4.0,
-          color: ManipurTheme.primaryBlue,
-        ),
-    ];
+    final polylines = <Polyline>[];
+    if (pickupPt != null && dropPt != null) {
+      if (_hasRouteClient) {
+        final route = _activeRoute;
+        if (route != null && route.points.length >= 2) {
+          if (route.isRoadRoute) {
+            polylines.add(
+              Polyline(
+                points: route.points,
+                strokeWidth: 4.8,
+                color: ManipurTheme.primaryBlue,
+                borderStrokeWidth: 2.0,
+                borderColor: Colors.white.withValues(alpha: 0.92),
+                strokeCap: StrokeCap.round,
+                strokeJoin: StrokeJoin.round,
+              ),
+            );
+          } else {
+            polylines.add(
+              Polyline(
+                points: route.points,
+                strokeWidth: 3.0,
+                color: ManipurTheme.muted.withValues(alpha: 0.8),
+                pattern: StrokePattern.dashed(segments: const [8, 6]),
+              ),
+            );
+          }
+        }
+      } else {
+        polylines.add(
+          Polyline(
+            points: [pickupPt, dropPt],
+            strokeWidth: 4.0,
+            color: ManipurTheme.primaryBlue,
+          ),
+        );
+      }
+    }
+
+    String? routeChipText;
+    Color routeChipAccent = ManipurTheme.primaryBlue;
+    if (_hasRouteClient && pickupPt != null && dropPt != null) {
+      final route = _activeRoute;
+      if (_routeLoading == true) {
+        routeChipText = 'Finding shortest road route…';
+        routeChipAccent = ManipurTheme.muted;
+      } else if (route != null && route.isRoadRoute) {
+        final km = (route.distanceM / 1000).toStringAsFixed(1);
+        routeChipText = route.provider == 'direct'
+            ? 'Same point'
+            : '$km km road • ~${route.etaMin} min';
+        routeChipAccent = ManipurTheme.primaryBlue;
+      } else if (route != null && !route.isRoadRoute) {
+        final km = (route.distanceM / 1000).toStringAsFixed(1);
+        routeChipText = '~$km km est. (offline)';
+        routeChipAccent = ManipurTheme.muted;
+      } else {
+        routeChipText = 'Road route unavailable';
+        routeChipAccent = ManipurTheme.muted;
+      }
+    }
 
     final isInteractive = useCenterPin
         ? widget.onCenterLocationChanged != null
@@ -435,11 +653,31 @@ class _LiveMapCardState extends State<LiveMapCard> {
             children: [
               TileLayer(
                 urlTemplate: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+                maxNativeZoom: 19,
                 userAgentPackageName: widget.userAgentPackageName,
               ),
               if (polylines.isNotEmpty) PolylineLayer(polylines: polylines),
               MarkerLayer(markers: markers),
             ],
+          ),
+
+          // Compact OpenStreetMap attribution pill
+          Positioned(
+            left: 10,
+            bottom: (widget.actionLabel != null && widget.onActionTap != null) ? 46 : 8,
+            child: IgnorePointer(
+              child: Container(
+                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                decoration: BoxDecoration(
+                  color: Colors.white.withValues(alpha: 0.78),
+                  borderRadius: BorderRadius.circular(4),
+                ),
+                child: const Text(
+                  '© OpenStreetMap',
+                  style: TextStyle(fontSize: 9, fontWeight: FontWeight.w600, color: ManipurTheme.muted),
+                ),
+              ),
+            ),
           ),
 
           // Fixed Uber / Rapido style center pin (lifts while dragging, lands on stop)
@@ -580,6 +818,51 @@ class _LiveMapCardState extends State<LiveMapCard> {
               ],
             ),
           ),
+
+          // Route distance/ETA pill (shortest road route)
+          if (routeChipText != null)
+            Positioned(
+              right: 10,
+              bottom: (isInteractive && widget.showModeSwitcher && hintText != null)
+                  ? 42
+                  : 10,
+              child: Container(
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                decoration: BoxDecoration(
+                  color: Colors.white.withValues(alpha: 0.96),
+                  borderRadius: BorderRadius.circular(999),
+                  border: Border.all(
+                    color: routeChipAccent.withValues(alpha: 0.25),
+                  ),
+                  boxShadow: const [BoxShadow(color: Color(0x220F172A), blurRadius: 6)],
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(
+                      _routeLoading == true
+                          ? Icons.sync_rounded
+                          : (_activeRoute?.isRoadRoute == true
+                              ? Icons.alt_route_rounded
+                              : Icons.cloud_off_rounded),
+                      size: 13,
+                      color: routeChipAccent,
+                    ),
+                    const SizedBox(width: 5),
+                    Text(
+                      routeChipText,
+                      style: TextStyle(
+                        color: routeChipAccent == ManipurTheme.muted
+                            ? ManipurTheme.muted
+                            : ManipurTheme.ink,
+                        fontSize: 10.5,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
 
           // Subtle tap-hint pill at bottom right when interactive
           if (isInteractive && widget.showModeSwitcher && hintText != null)

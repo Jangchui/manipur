@@ -338,6 +338,7 @@ class _CustomerHomeScreenState extends State<CustomerHomeScreen> {
   bool _parcelEnabled = false;
   bool _googlePlacesEnabled = false;
   bool _osmSearchEnabled = false;
+  int? _placesDbCount;
   String _helpline = '';
   List<LandmarkModel> _landmarks = [];
   LandmarkModel? _pickup;
@@ -350,7 +351,12 @@ class _CustomerHomeScreenState extends State<CustomerHomeScreen> {
   double? _mapFocusLat;
   double? _mapFocusLng;
   String _mapPinMode = 'pickup'; // 'pickup' | 'drop'
+  bool? _pinEditUnlocked; // When drop is set, map panning stays locked until user taps Pickup/Drop manually
   List<FareQuoteModel> _quotes = [];
+
+  bool get _hasDrop => _dropPin != null || _drop != null;
+  bool get _isCenterPinActive =>
+      _activeRide == null && (!_hasDrop || _pinEditUnlocked == true);
   List<NearbyVehicleModel> _nearbyVehicles = [];
   RideModel? _activeRide;
   String? _lastCompletedRideId;
@@ -456,9 +462,10 @@ class _CustomerHomeScreenState extends State<CustomerHomeScreen> {
       final geo = boot['geo'] as Map<String, dynamic>?;
       final nextGoogle = geo?['googlePlacesEnabled'] == true;
       final nextOsm = geo?['osmSearchEnabled'] == true;
+      final nextPlacesCount = (geo?['placesDbCount'] as num?)?.toInt() ?? 0;
       final nextHelpline = (boot['helplinePhone'] ?? '') as String;
       final bootSig =
-          '$nextZonePaused|$nextPauseMsg|$nextFood|$nextParcel|$nextGoogle|$nextOsm|$nextHelpline';
+          '$nextZonePaused|$nextPauseMsg|$nextFood|$nextParcel|$nextGoogle|$nextOsm|$nextPlacesCount|$nextHelpline';
       if (bootSig != _lastBootstrapSig) {
         _lastBootstrapSig = bootSig;
         await widget.api.cacheBootstrap(boot);
@@ -477,6 +484,7 @@ class _CustomerHomeScreenState extends State<CustomerHomeScreen> {
           _parcelEnabled != nextParcel ||
           _googlePlacesEnabled != nextGoogle ||
           _osmSearchEnabled != nextOsm ||
+          (_placesDbCount ?? 0) != nextPlacesCount ||
           _helpline != nextHelpline ||
           !identical(_landmarks, lms) ||
           _rideChanged(_activeRide, active) ||
@@ -495,6 +503,7 @@ class _CustomerHomeScreenState extends State<CustomerHomeScreen> {
         _parcelEnabled = nextParcel;
         _googlePlacesEnabled = nextGoogle;
         _osmSearchEnabled = nextOsm;
+        _placesDbCount = nextPlacesCount;
         _helpline = nextHelpline;
         _landmarks = lms;
         _nearbyVehicles = nextNearby;
@@ -677,6 +686,9 @@ class _CustomerHomeScreenState extends State<CustomerHomeScreen> {
         _pickupPin = pin;
         _pickupIsCurrentLocation = true;
         _mapPinMode = 'drop';
+        if (_hasDrop) {
+          _pinEditUnlocked = false;
+        }
         _quotes = [];
         _mapFocusLat = fix.lat;
         _mapFocusLng = fix.lng;
@@ -695,7 +707,7 @@ class _CustomerHomeScreenState extends State<CustomerHomeScreen> {
   }
 
   Future<void> _handleHomeCenterChanged(double lat, double lng) async {
-    if (_activeRide != null) return;
+    if (_activeRide != null || !_isCenterPinActive) return;
     final isPickup = _mapPinMode == 'pickup';
     String label = 'Pinned (${lat.toStringAsFixed(5)}, ${lng.toStringAsFixed(5)})';
     String tip = '';
@@ -706,7 +718,8 @@ class _CustomerHomeScreenState extends State<CustomerHomeScreen> {
       tip = (res['pickupTip'] ?? '') as String;
       lmId = res['nearestLandmarkId'] as String?;
     } catch (_) {}
-    if (!mounted || _activeRide != null) return;
+    if (!mounted || _activeRide != null || !_isCenterPinActive) return;
+    if ((_mapPinMode == 'pickup') != isPickup) return;
     final pin = PinnedLocation(
       lat: lat,
       lng: lng,
@@ -740,6 +753,7 @@ class _CustomerHomeScreenState extends State<CustomerHomeScreen> {
         : (_dropPin?.lng ?? _drop?.lng);
     setState(() {
       _mapPinMode = mode;
+      _pinEditUnlocked = true;
       if (targetLat != null && targetLng != null) {
         _mapFocusLat = targetLat;
         _mapFocusLng = targetLng;
@@ -762,6 +776,7 @@ class _CustomerHomeScreenState extends State<CustomerHomeScreen> {
         isMeitei: widget.strings.isMeitei,
         googlePlacesEnabled: _googlePlacesEnabled,
         osmSearchEnabled: _osmSearchEnabled,
+        placesDbCount: _placesDbCount,
         onPickOnMap: () {
           Navigator.of(context).pop();
           _openPinPicker(isPickup: false);
@@ -786,12 +801,12 @@ class _CustomerHomeScreenState extends State<CustomerHomeScreen> {
         _drop = selected;
         _dropPin = null;
       }
+      _pinEditUnlocked = false;
+      _mapPinMode = 'drop';
       _quotes = [];
-      if (_mapPinMode == 'drop') {
-        _mapFocusLat = selected.lat;
-        _mapFocusLng = selected.lng;
-        _mapFocusVersion++;
-      }
+      _mapFocusLat = selected.lat;
+      _mapFocusLng = selected.lng;
+      _mapFocusVersion++;
       _infoMsg = 'Drop set: ${isExternalPlace ? selected.primaryName : selected.displayName(widget.strings.isMeitei)}';
     });
   }
@@ -824,8 +839,13 @@ class _CustomerHomeScreenState extends State<CustomerHomeScreen> {
         _pickupPin = picked;
         _pickupIsCurrentLocation = false;
         _mapPinMode = 'drop';
+        if (_hasDrop) {
+          _pinEditUnlocked = false;
+        }
       } else {
         _dropPin = picked;
+        _mapPinMode = 'drop';
+        _pinEditUnlocked = false;
       }
       _quotes = [];
       _infoMsg = picked.isPickup ? 'Pickup pin set: ${picked.label}' : 'Drop pin set: ${picked.label}';
@@ -1011,6 +1031,7 @@ class _CustomerHomeScreenState extends State<CustomerHomeScreen> {
                                                         _pickupPin = null;
                                                         _pickupIsCurrentLocation = false;
                                                         _mapPinMode = 'pickup';
+                                                        _pinEditUnlocked = true;
                                                       });
                                                       unawaited(_refreshNearbyVehicles(lat: _pickup?.lat, lng: _pickup?.lng));
                                                     },
@@ -1056,6 +1077,9 @@ class _CustomerHomeScreenState extends State<CustomerHomeScreen> {
                                                         _pickupIsCurrentLocation = false;
                                                         if (v != null) {
                                                           _mapPinMode = 'drop';
+                                                          if (_hasDrop) {
+                                                            _pinEditUnlocked = false;
+                                                          }
                                                           _mapFocusLat = v.lat;
                                                           _mapFocusLng = v.lng;
                                                           _mapFocusVersion++;
@@ -1189,6 +1213,8 @@ class _CustomerHomeScreenState extends State<CustomerHomeScreen> {
                                                       onPressed: () => setState(() {
                                                         _dropPin = null;
                                                         _drop = null;
+                                                        _pinEditUnlocked = false;
+                                                        _mapPinMode = 'drop';
                                                         _quotes = [];
                                                       }),
                                                     )
@@ -1342,11 +1368,11 @@ class _CustomerHomeScreenState extends State<CustomerHomeScreen> {
                                 : null,
                             badgeText: _activeRide != null ? 'Live Ride Map' : null,
                             showModeSwitcher: _activeRide == null,
-                            activePinMode: _activeRide == null ? _mapPinMode : null,
+                            activePinMode: _isCenterPinActive ? _mapPinMode : null,
                             onPinModeChanged: _activeRide == null ? _switchHomePinMode : null,
-                            centerPinMode: _activeRide == null,
+                            centerPinMode: _isCenterPinActive,
                             onCenterLocationChanged:
-                                _activeRide == null ? _handleHomeCenterChanged : null,
+                                _isCenterPinActive ? _handleHomeCenterChanged : null,
                             actionLabel: _activeRide == null ? 'Full Map' : null,
                             onActionTap: _activeRide == null
                                 ? () => _openPinPicker(isPickup: _mapPinMode == 'pickup')
@@ -1354,6 +1380,7 @@ class _CustomerHomeScreenState extends State<CustomerHomeScreen> {
                             focusVersion: _mapFocusVersion,
                             focusLat: _mapFocusLat,
                             focusLng: _mapFocusLng,
+                            apiClient: widget.api,
                             userAgentPackageName: 'com.manipur.superapp.customer',
                           ),
                           if (_activeRide == null && (!_offline || _nearbyVehicles.isNotEmpty)) ...[
@@ -1631,6 +1658,7 @@ class _DestinationSearchSheet extends StatefulWidget {
   final bool isMeitei;
   final bool googlePlacesEnabled;
   final bool osmSearchEnabled;
+  final int? placesDbCount;
   final VoidCallback onPickOnMap;
 
   const _DestinationSearchSheet({
@@ -1639,6 +1667,7 @@ class _DestinationSearchSheet extends StatefulWidget {
     required this.isMeitei,
     this.googlePlacesEnabled = false,
     this.osmSearchEnabled = false,
+    this.placesDbCount,
     required this.onPickOnMap,
   });
 
@@ -1653,6 +1682,11 @@ class _DestinationSearchSheetState extends State<_DestinationSearchSheet> {
   bool _searching = false;
   String? _searchError;
 
+  static const _qualifiers = {
+    'village', 'bazar', 'bazaar', 'market', 'leikai', 'colony', 'town',
+    'road', 'rd', 'street', 'st', 'lane', 'manipur', 'india', 'near', 'main',
+  };
+
   @override
   void initState() {
     super.initState();
@@ -1664,6 +1698,39 @@ class _DestinationSearchSheetState extends State<_DestinationSearchSheet> {
     _debounce?.cancel();
     _searchCtrl.dispose();
     super.dispose();
+  }
+
+  List<LandmarkModel> _filterLocal(String query) {
+    final norm = query.toLowerCase().replaceAll(RegExp(r'[^a-z0-9\s]+'), ' ').trim();
+    if (norm.isEmpty) return widget.landmarks;
+    final rawToks = norm.split(RegExp(r'\s+')).where((t) => t.isNotEmpty).toList();
+    final coreToks = rawToks.where((t) => !_qualifiers.contains(t)).toList();
+    final toks = coreToks.isNotEmpty ? coreToks : rawToks;
+
+    final scored = <(int, LandmarkModel)>[];
+    for (final l in widget.landmarks) {
+      final pLow = l.primaryName.toLowerCase();
+      final locLow = l.locality.toLowerCase();
+      final mniLow = l.nameMni.toLowerCase();
+      final altsLow = (l.altSpellings ?? const []).join(' ').toLowerCase();
+      final hay = '$pLow $altsLow $locLow $mniLow';
+
+      var score = 0;
+      if (pLow == norm) {
+        score = 100;
+      } else if (pLow.startsWith(norm)) {
+        score = 80;
+      } else if (pLow.contains(norm) || altsLow.contains(norm) || mniLow.contains(norm)) {
+        score = 60;
+      } else if (toks.every((t) => hay.contains(t))) {
+        score = 45;
+      }
+      if (score > 0) {
+        scored.add((score, l));
+      }
+    }
+    scored.sort((a, b) => b.$1.compareTo(a.$1));
+    return scored.map((e) => e.$2).toList();
   }
 
   Future<void> _runRemoteSearch(String q) async {
@@ -1695,19 +1762,13 @@ class _DestinationSearchSheetState extends State<_DestinationSearchSheet> {
       });
       return;
     }
-    final lower = q.toLowerCase();
     setState(() {
-      _results = widget.landmarks
-          .where((l) =>
-              l.primaryName.toLowerCase().contains(lower) ||
-              l.locality.toLowerCase().contains(lower) ||
-              l.nameMni.toLowerCase().contains(lower))
-          .toList();
+      _results = _filterLocal(q);
       _searching = true;
       _searchError = null;
     });
     _debounce?.cancel();
-    _debounce = Timer(const Duration(milliseconds: 350), () => _runRemoteSearch(q));
+    _debounce = Timer(const Duration(milliseconds: 220), () => _runRemoteSearch(q));
   }
 
   void _onSubmit(String raw) {
@@ -1739,10 +1800,27 @@ class _DestinationSearchSheetState extends State<_DestinationSearchSheet> {
         return Icons.directions_bus_rounded;
       case 'JUNCTION':
         return Icons.alt_route_rounded;
-      case 'GOOGLE_PLACE':
-        return Icons.place_rounded;
+      case 'ROAD':
+        return Icons.add_road_rounded;
+      case 'CITY':
+      case 'TOWN':
+        return Icons.location_city_rounded;
+      case 'LOCALITY':
+        return Icons.home_work_rounded;
       case 'VILLAGE':
         return Icons.holiday_village_rounded;
+      case 'TEMPLE':
+        return Icons.temple_hindu_rounded;
+      case 'BANK':
+        return Icons.account_balance_wallet_rounded;
+      case 'FUEL':
+        return Icons.local_gas_station_rounded;
+      case 'FOOD':
+        return Icons.restaurant_rounded;
+      case 'SHOP':
+        return Icons.shopping_bag_rounded;
+      case 'GOOGLE_PLACE':
+        return Icons.place_rounded;
       case 'OSM_PLACE':
         return Icons.map_rounded;
       default:
@@ -1782,21 +1860,23 @@ class _DestinationSearchSheetState extends State<_DestinationSearchSheet> {
                 Container(
                   padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
                   decoration: BoxDecoration(
-                    color: (widget.googlePlacesEnabled || widget.osmSearchEnabled)
+                    color: (widget.googlePlacesEnabled || widget.osmSearchEnabled || (widget.placesDbCount ?? 0) > 0)
                         ? ManipurTheme.okBg
                         : ManipurTheme.surfaceSoft,
                     borderRadius: BorderRadius.circular(999),
                   ),
                   child: Text(
                     widget.googlePlacesEnabled
-                        ? 'Google + ${widget.landmarks.length} places'
-                        : widget.osmSearchEnabled
-                            ? 'Free live + ${widget.landmarks.length}'
-                            : '${widget.landmarks.length} places',
+                        ? 'Google + ${(widget.placesDbCount ?? 0) > 0 ? '${widget.placesDbCount} places' : '${widget.landmarks.length} places'}'
+                        : (widget.placesDbCount ?? 0) > 0
+                            ? '${widget.placesDbCount! + widget.landmarks.length} places'
+                            : widget.osmSearchEnabled
+                                ? 'Free live + ${widget.landmarks.length}'
+                                : '${widget.landmarks.length} places',
                     style: TextStyle(
                       fontSize: 11,
                       fontWeight: FontWeight.w700,
-                      color: (widget.googlePlacesEnabled || widget.osmSearchEnabled)
+                      color: (widget.googlePlacesEnabled || widget.osmSearchEnabled || (widget.placesDbCount ?? 0) > 0)
                           ? ManipurTheme.okGreen
                           : ManipurTheme.primaryBlue,
                     ),

@@ -27,6 +27,10 @@ GOOGLE_GEO_TIMEOUT_S = float(os.environ.get("GOOGLE_GEO_TIMEOUT_S", "4.0"))
 OSM_NOMINATIM_ENABLED = os.environ.get("OSM_NOMINATIM_ENABLED", "1") == "1"
 OSM_NOMINATIM_USER_AGENT = os.environ.get("OSM_NOMINATIM_USER_AGENT", "ManipurSuperApp/1.0 (+local-dev)")
 OSM_VIEWBOX_MANIPUR = os.environ.get("OSM_VIEWBOX_MANIPUR", "92.95,25.70,94.80,23.80")
+OSRM_ENABLED = os.environ.get("OSRM_ENABLED", "1") == "1"
+OSRM_BASE_URL = os.environ.get("OSRM_BASE_URL", "https://router.project-osrm.org").rstrip("/")
+OSRM_PROFILE = os.environ.get("OSRM_PROFILE", "driving").strip().lower()
+OSRM_TIMEOUT_S = float(os.environ.get("OSRM_TIMEOUT_S", "4.0"))
 
 # Regulatory & commercial rules (verified late-2026 baseline)
 # Edit these to live-test quote / ledger math instantly!

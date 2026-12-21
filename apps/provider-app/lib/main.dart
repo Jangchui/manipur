@@ -641,6 +641,7 @@ class _ManipurProviderAppState extends State<ManipurProviderApp> {
                                               : (_offers.isNotEmpty ? 'Offer Route • Tap map to move GPS' : 'Tap map to move GPS'),
                                           actionLabel: 'Set Coords',
                                           onActionTap: _sendLocationPing,
+                                          apiClient: _api,
                                           userAgentPackageName: 'com.manipur.superapp.provider',
                                         ),
 

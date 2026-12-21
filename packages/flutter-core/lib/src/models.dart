@@ -1,3 +1,5 @@
+import 'package:latlong2/latlong.dart';
+
 class LandmarkModel {
   final String id;
   final String primaryName;
@@ -8,6 +10,7 @@ class LandmarkModel {
   final double lng;
   final String? category;
   final String? source;
+  final List<String>? altSpellings;
 
   LandmarkModel({
     required this.id,
@@ -19,19 +22,28 @@ class LandmarkModel {
     required this.lng,
     this.category,
     this.source,
+    this.altSpellings,
   });
 
-  factory LandmarkModel.fromJson(Map<String, dynamic> j) => LandmarkModel(
-        id: j['id'] as String,
-        primaryName: j['primaryName'] as String,
-        nameMni: (j['nameMni'] ?? j['primaryName']) as String,
-        locality: (j['locality'] ?? '') as String,
-        pickupTip: (j['pickupTip'] ?? '') as String,
-        lat: (j['lat'] as num).toDouble(),
-        lng: (j['lng'] as num).toDouble(),
-        category: j['category'] as String?,
-        source: j['source'] as String?,
-      );
+  factory LandmarkModel.fromJson(Map<String, dynamic> j) {
+    final rawAlts = j['altSpellings'];
+    List<String>? alts;
+    if (rawAlts is List) {
+      alts = rawAlts.map((e) => e.toString()).where((e) => e.isNotEmpty).toList();
+    }
+    return LandmarkModel(
+      id: j['id'] as String,
+      primaryName: j['primaryName'] as String,
+      nameMni: (j['nameMni'] ?? j['primaryName']) as String,
+      locality: (j['locality'] ?? '') as String,
+      pickupTip: (j['pickupTip'] ?? '') as String,
+      lat: (j['lat'] as num).toDouble(),
+      lng: (j['lng'] as num).toDouble(),
+      category: j['category'] as String?,
+      source: j['source'] as String?,
+      altSpellings: alts,
+    );
+  }
 
   String displayName(bool isMeitei) => isMeitei ? '$nameMni — $primaryName' : primaryName;
 
@@ -231,5 +243,54 @@ class NearbyVehicleModel {
       default:
         return vehicleCategory;
     }
+  }
+}
+
+class RoutePathModel {
+  final List<LatLng> points;
+  final int distanceM;
+  final int durationS;
+  final int etaMin;
+  final int straightDistanceM;
+  final int alternativesConsidered;
+  final String provider;
+  final String selection;
+  final bool isRoadRoute;
+
+  const RoutePathModel({
+    required this.points,
+    required this.distanceM,
+    required this.durationS,
+    required this.etaMin,
+    required this.straightDistanceM,
+    this.alternativesConsidered = 1,
+    required this.provider,
+    this.selection = 'shortest_distance',
+    required this.isRoadRoute,
+  });
+
+  factory RoutePathModel.fromJson(Map<String, dynamic> j) {
+    final rawPts = (j['points'] as List<dynamic>? ?? const []);
+    final pts = <LatLng>[];
+    for (final p in rawPts) {
+      if (p is List && p.length >= 2) {
+        final lat = (p[0] as num?)?.toDouble();
+        final lng = (p[1] as num?)?.toDouble();
+        if (lat != null && lng != null) {
+          pts.add(LatLng(lat, lng));
+        }
+      }
+    }
+    return RoutePathModel(
+      points: pts,
+      distanceM: (j['distanceM'] as num?)?.toInt() ?? 0,
+      durationS: (j['durationS'] as num?)?.toInt() ?? 0,
+      etaMin: (j['etaMin'] as num?)?.toInt() ?? 1,
+      straightDistanceM: (j['straightDistanceM'] as num?)?.toInt() ?? 0,
+      alternativesConsidered: (j['alternativesConsidered'] as num?)?.toInt() ?? 1,
+      provider: (j['provider'] ?? 'fallback') as String,
+      selection: (j['selection'] ?? 'shortest_distance') as String,
+      isRoadRoute: (j['isRoadRoute'] as bool?) ?? false,
+    );
   }
 }

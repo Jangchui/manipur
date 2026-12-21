@@ -16,6 +16,7 @@ import sqlite3
 import sys
 import threading
 import time
+import unicodedata
 from collections import deque
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -496,6 +497,724 @@ def _osm_reverse_geocode(lat: float, lng: float, store: dict) -> dict | None:
             cache.clear()
         cache[ckey] = {"ts": now_m, "data": data}
     return dict(data)
+
+
+# ---------------------------------------------------------------------------
+# Shortest Road-Route Adapter (Google Directions -> OSRM -> fallback)
+# Picks the shortest ROAD distance among alternative routes — NOT straight-line!
+# ---------------------------------------------------------------------------
+
+_ROUTE_CACHE_TTL_SEC = 3600.0
+_ROUTE_BACKOFF_SEC = 15.0
+
+
+def _osrm_route_active() -> bool:
+    return getattr(config, "GEO_PROVIDER", "auto") != "local" and bool(
+        getattr(config, "OSRM_ENABLED", True)
+    )
+
+
+def _route_cache_key(prefix: str, p_lat: float, p_lng: float, d_lat: float, d_lng: float) -> str:
+    return f"{prefix}:{round(p_lat, 5)},{round(p_lng, 5)}->{round(d_lat, 5)},{round(d_lng, 5)}"
+
+
+def _decode_google_polyline(encoded: str) -> list[list[float]]:
+    """Decode a Google encoded polyline string into [[lat, lng], ...]."""
+    points: list[list[float]] = []
+    index = 0
+    lat = 0
+    lng = 0
+    length = len(encoded)
+    while index < length:
+        for is_lng in (False, True):
+            shift = 0
+            result = 0
+            while index < length:
+                b = ord(encoded[index]) - 63
+                index += 1
+                result |= (b & 0x1F) << shift
+                shift += 5
+                if b < 0x20:
+                    break
+            delta = ~(result >> 1) if (result & 1) else (result >> 1)
+            if is_lng:
+                lng += delta
+            else:
+                lat += delta
+        points.append([round(lat / 1e5, 6), round(lng / 1e5, 6)])
+    return points
+
+
+def _route_payload(
+    p_lat: float,
+    p_lng: float,
+    d_lat: float,
+    d_lng: float,
+    points: list[list[float]],
+    distance_m: int,
+    duration_s: int,
+    provider: str,
+    is_road_route: bool,
+    alternatives_considered: int = 1,
+) -> dict:
+    straight_m = straight_distance_m(p_lat, p_lng, d_lat, d_lng)
+    dur_s = max(0, int(duration_s))
+    return {
+        "pickup": {"lat": round(p_lat, 6), "lng": round(p_lng, 6)},
+        "drop": {"lat": round(d_lat, 6), "lng": round(d_lng, 6)},
+        "points": points,
+        "distanceM": max(0, int(distance_m)),
+        "durationS": dur_s,
+        "etaMin": max(1, int(round(dur_s / 60.0))) if dur_s > 0 else 1,
+        "straightDistanceM": straight_m,
+        "alternativesConsidered": max(1, int(alternatives_considered)),
+        "provider": provider,
+        "selection": "shortest_distance",
+        "isRoadRoute": bool(is_road_route),
+    }
+
+
+def _google_shortest_road_route(
+    p_lat: float,
+    p_lng: float,
+    d_lat: float,
+    d_lng: float,
+    store: dict,
+    conn: sqlite3.Connection | None = None,
+) -> dict | None:
+    if not _google_geo_active():
+        return None
+    ckey = _route_cache_key("groute", p_lat, p_lng, d_lat, d_lng)
+    now_m = time.monotonic()
+    with store["lock"]:
+        cache = store.setdefault("routeCache", {})
+        cached = cache.get(ckey)
+        if cached and now_m - cached["ts"] < _ROUTE_CACHE_TTL_SEC:
+            return dict(cached["data"])
+        if now_m < store.get("googleRouteBackoffUntilMono", 0.0):
+            return None
+
+    if conn is not None:
+        persisted = _geo_db_cache_get(conn, ckey)
+        if isinstance(persisted, dict) and persisted.get("isRoadRoute") and len(persisted.get("points") or []) >= 2:
+            with store["lock"]:
+                store.setdefault("routeCache", {})[ckey] = {"ts": now_m, "data": persisted}
+            return dict(persisted)
+
+    params = urlencode({
+        "origin": f"{p_lat:.6f},{p_lng:.6f}",
+        "destination": f"{d_lat:.6f},{d_lng:.6f}",
+        "mode": "driving",
+        "alternatives": "true",
+        "region": "in",
+        "key": config.GOOGLE_MAPS_API_KEY,
+    })
+    payload = _google_http_get_json(
+        f"https://maps.googleapis.com/maps/api/directions/json?{params}"
+    )
+    if not isinstance(payload, dict):
+        with store["lock"]:
+            store["googleRouteBackoffUntilMono"] = time.monotonic() + _ROUTE_BACKOFF_SEC
+        return None
+    if payload.get("status") != "OK":
+        return None
+
+    candidates: list[tuple[int, int, list[list[float]]]] = []
+    for r in payload.get("routes") or []:
+        legs = r.get("legs") or []
+        enc = ((r.get("overview_polyline") or {}).get("points") or "").strip()
+        if not legs or not enc:
+            continue
+        dist_m = int(sum((leg.get("distance") or {}).get("value") or 0 for leg in legs))
+        dur_s = int(sum((leg.get("duration") or {}).get("value") or 0 for leg in legs))
+        if dist_m <= 0:
+            continue
+        pts = _decode_google_polyline(enc)
+        if len(pts) >= 2:
+            candidates.append((dist_m, dur_s, pts))
+
+    if not candidates:
+        return None
+
+    # Always pick the shortest ROAD distance route, not the fastest-by-duration one
+    best_dist_m, best_dur_s, best_pts = min(candidates, key=lambda c: c[0])
+    data = _route_payload(
+        p_lat, p_lng, d_lat, d_lng, best_pts, best_dist_m, best_dur_s,
+        provider="google", is_road_route=True, alternatives_considered=len(candidates),
+    )
+    if conn is not None:
+        _geo_db_cache_put(conn, ckey, "ROUTE", data)
+    with store["lock"]:
+        store["googleRouteBackoffUntilMono"] = 0.0
+        cache = store.setdefault("routeCache", {})
+        if len(cache) > 250:
+            cache.clear()
+        cache[ckey] = {"ts": now_m, "data": data}
+    return dict(data)
+
+
+def _osrm_http_get_json(url: str) -> dict | None:
+    try:
+        ua = getattr(config, "OSM_NOMINATIM_USER_AGENT", "ManipurSuperApp/1.0 (+local-dev)")
+        req = UrlRequest(url, headers={"User-Agent": ua})
+        timeout = float(getattr(config, "OSRM_TIMEOUT_S", 4.0))
+        with url_open(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except Exception:
+        return None
+
+
+def _osrm_shortest_road_route(
+    p_lat: float,
+    p_lng: float,
+    d_lat: float,
+    d_lng: float,
+    store: dict,
+    conn: sqlite3.Connection | None = None,
+) -> dict | None:
+    if not _osrm_route_active():
+        return None
+    ckey = _route_cache_key("osrm_route", p_lat, p_lng, d_lat, d_lng)
+    now_m = time.monotonic()
+    with store["lock"]:
+        cache = store.setdefault("routeCache", {})
+        cached = cache.get(ckey)
+        if cached and now_m - cached["ts"] < _ROUTE_CACHE_TTL_SEC:
+            return dict(cached["data"])
+        if now_m < store.get("osrmBackoffUntilMono", 0.0):
+            return None
+
+    if conn is not None:
+        persisted = _geo_db_cache_get(conn, ckey)
+        if isinstance(persisted, dict) and persisted.get("isRoadRoute") and len(persisted.get("points") or []) >= 2:
+            with store["lock"]:
+                store.setdefault("routeCache", {})[ckey] = {"ts": now_m, "data": persisted}
+            return dict(persisted)
+
+    base = getattr(config, "OSRM_BASE_URL", "https://router.project-osrm.org").rstrip("/")
+    profile = getattr(config, "OSRM_PROFILE", "driving").strip().lower() or "driving"
+    if profile not in ("driving", "car", "bike", "foot", "cycling", "walking"):
+        profile = "driving"
+    params = urlencode({
+        "overview": "full",
+        "geometries": "geojson",
+        "alternatives": "true",
+        "steps": "false",
+    })
+    url = f"{base}/route/v1/{profile}/{p_lng:.6f},{p_lat:.6f};{d_lng:.6f},{d_lat:.6f}?{params}"
+    payload = _osrm_http_get_json(url)
+    if not isinstance(payload, dict):
+        with store["lock"]:
+            store["osrmBackoffUntilMono"] = time.monotonic() + _ROUTE_BACKOFF_SEC
+        return None
+    if payload.get("code") != "Ok":
+        return None
+
+    candidates: list[tuple[int, int, list[list[float]]]] = []
+    for r in payload.get("routes") or []:
+        dist_raw = r.get("distance")
+        dur_raw = r.get("duration") or 0
+        coords = (r.get("geometry") or {}).get("coordinates") or []
+        if dist_raw is None or float(dist_raw) <= 0 or len(coords) < 2:
+            continue
+        pts: list[list[float]] = []
+        for coord in coords:
+            if isinstance(coord, (list, tuple)) and len(coord) >= 2:
+                try:
+                    pts.append([round(float(coord[1]), 6), round(float(coord[0]), 6)])
+                except (TypeError, ValueError):
+                    continue
+        if len(pts) >= 2:
+            candidates.append((int(round(float(dist_raw))), int(round(float(dur_raw))), pts))
+
+    if not candidates:
+        return None
+
+    # Always pick the shortest ROAD distance route, NOT the fastest-by-duration one
+    best_dist_m, best_dur_s, best_pts = min(candidates, key=lambda c: c[0])
+    data = _route_payload(
+        p_lat, p_lng, d_lat, d_lng, best_pts, best_dist_m, best_dur_s,
+        provider="osrm", is_road_route=True, alternatives_considered=len(candidates),
+    )
+    if conn is not None:
+        _geo_db_cache_put(conn, ckey, "ROUTE", data)
+    with store["lock"]:
+        store["osrmBackoffUntilMono"] = 0.0
+        cache = store.setdefault("routeCache", {})
+        if len(cache) > 250:
+            cache.clear()
+        cache[ckey] = {"ts": now_m, "data": data}
+    return dict(data)
+
+
+def get_shortest_road_route(
+    p_lat: float,
+    p_lng: float,
+    d_lat: float,
+    d_lng: float,
+    store: dict,
+    conn: sqlite3.Connection | None = None,
+) -> dict:
+    """Resolve the shortest road-network route from pickup to drop."""
+    straight_m = straight_distance_m(p_lat, p_lng, d_lat, d_lng)
+    if straight_m < 15:
+        return _route_payload(
+            p_lat, p_lng, d_lat, d_lng,
+            points=[[round(p_lat, 6), round(p_lng, 6)], [round(d_lat, 6), round(d_lng, 6)]],
+            distance_m=straight_m,
+            duration_s=0,
+            provider="direct",
+            is_road_route=True,
+            alternatives_considered=1,
+        )
+
+    g_route = _google_shortest_road_route(p_lat, p_lng, d_lat, d_lng, store, conn)
+    if g_route is not None:
+        return g_route
+
+    o_route = _osrm_shortest_road_route(p_lat, p_lng, d_lat, d_lng, store, conn)
+    if o_route is not None:
+        return o_route
+
+    est_m = haversine_m(p_lat, p_lng, d_lat, d_lng)
+    est_dur_s = max(60, int(round(est_m / 7.5)))
+    return _route_payload(
+        p_lat, p_lng, d_lat, d_lng,
+        points=[[round(p_lat, 6), round(p_lng, 6)], [round(d_lat, 6), round(d_lng, 6)]],
+        distance_m=est_m,
+        duration_s=est_dur_s,
+        provider="fallback",
+        is_road_route=False,
+        alternatives_considered=1,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Offline Detailed Manipur OSM Places DB (FTS5 + Trigram + Phonetic + Fuzzy)
+# ---------------------------------------------------------------------------
+
+_SEARCH_NON_ALNUM_RE = re.compile(r"[^a-z0-9\s]+")
+_SEARCH_SPACE_RE = re.compile(r"\s+")
+_SEARCH_QUALIFIERS = {
+    "village", "bazar", "bazaar", "market", "leikai", "colony", "town",
+    "road", "rd", "street", "st", "lane", "manipur", "india", "near", "main",
+}
+
+
+def _normalize_search_text(text: str) -> str:
+    if not text:
+        return ""
+    s = unicodedata.normalize("NFKD", text)
+    s = "".join(ch for ch in s if not unicodedata.combining(ch))
+    s = s.lower().replace("&", " and ")
+    s = _SEARCH_NON_ALNUM_RE.sub(" ", s)
+    return _SEARCH_SPACE_RE.sub(" ", s).strip()
+
+
+def _phonetic_search_word(word: str) -> str:
+    w = _normalize_search_text(word)
+    if not w:
+        return ""
+    w = w.replace("bazaar", "bazar").replace("bazaars", "bazar")
+    w = w.replace("keithel", "kethel").replace("keithal", "kethel")
+    w = w.replace("ph", "f").replace("sh", "s").replace("ch", "z").replace("zh", "z")
+    w = w.replace("kh", "k").replace("gh", "g").replace("bh", "b").replace("dh", "d").replace("th", "t")
+    w = w.replace("ee", "i").replace("oo", "u").replace("aa", "a").replace("ei", "i").replace("ai", "a")
+    w = w.replace("ey", "i").replace("ay", "a").replace("y", "i").replace("w", "v").replace("q", "k")
+    w = w.replace("j", "z").replace("c", "k").replace("e", "i").replace("o", "u")
+    out = []
+    for ch in w:
+        if not out or out[-1] != ch:
+            out.append(ch)
+    return "".join(out)
+
+
+def _phonetic_search_text(text: str) -> str:
+    norm = _normalize_search_text(text)
+    if not norm:
+        return ""
+    return " ".join(_phonetic_search_word(tok) for tok in norm.split() if tok)
+
+
+def _bounded_edit_distance(a: str, b: str, max_dist: int = 2) -> int:
+    if a == b:
+        return 0
+    la, lb = len(a), len(b)
+    if abs(la - lb) > max_dist:
+        return max_dist + 1
+    prev = list(range(lb + 1))
+    for i in range(1, la + 1):
+        curr = [i] + [0] * lb
+        row_min = curr[0]
+        ca = a[i - 1]
+        for j in range(1, lb + 1):
+            cost = 0 if ca == b[j - 1] else 1
+            v = min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost)
+            curr[j] = v
+            if v < row_min:
+                row_min = v
+        if row_min > max_dist:
+            return max_dist + 1
+        prev = curr
+    return prev[lb]
+
+
+def _places_db_path() -> Path:
+    return Path(__file__).resolve().parent / "data" / "manipur_places.db"
+
+
+def _open_places_db() -> sqlite3.Connection | None:
+    p = _places_db_path()
+    if not p.exists():
+        return None
+    try:
+        conn = sqlite3.connect(f"file:{p}?mode=ro", uri=True, timeout=3.0)
+        conn.row_factory = sqlite3.Row
+        return conn
+    except Exception:
+        return None
+
+
+def _places_db_count(store: dict) -> int:
+    p = _places_db_path()
+    if not p.exists():
+        return 0
+    try:
+        mtime_ns = p.stat().st_mtime_ns
+    except OSError:
+        return 0
+    with store["lock"]:
+        cached = store.get("placesDbMeta")
+        if cached and cached.get("mtimeNs") == mtime_ns:
+            return int(cached["count"])
+    pconn = _open_places_db()
+    if pconn is None:
+        return 0
+    try:
+        cnt = int(pconn.execute("SELECT COUNT(*) FROM places").fetchone()[0])
+    except Exception:
+        cnt = 0
+    finally:
+        pconn.close()
+    with store["lock"]:
+        store["placesDbMeta"] = {"mtimeNs": mtime_ns, "count": cnt}
+    return cnt
+
+
+def _fts_token(tok: str) -> str:
+    clean = re.sub(r"[^a-z0-9]", "", tok)
+    return f'"{clean}"*' if clean else ""
+
+
+def _score_place_match(
+    item: dict,
+    norm_q: str,
+    core_tokens: list[str],
+    phon_tokens: list[str],
+) -> float:
+    if not norm_q:
+        return float(item.get("_priority", 50)) + (100.0 if item.get("source") == "local" else 0.0)
+
+    primary_norm = _normalize_search_text(item.get("primaryName", ""))
+    alt_str = " ".join(item.get("altSpellings") or [])
+    alt_norm = _normalize_search_text(alt_str)
+    loc_norm = _normalize_search_text(item.get("locality", ""))
+    mni_low = (item.get("nameMni") or "").lower()
+    hay_norm = f"{primary_norm} {alt_norm} {loc_norm}".strip()
+    hay_words = hay_norm.split()
+    primary_words = primary_norm.split()
+    phon_hay = item.get("_phoneticKey") or _phonetic_search_text(hay_norm)
+    phon_words = phon_hay.split()
+
+    score = 0.0
+    if primary_norm == norm_q:
+        score += 1000.0
+    elif primary_norm.startswith(norm_q):
+        score += 650.0
+    elif norm_q in primary_norm:
+        score += 360.0
+    elif norm_q in alt_norm:
+        score += 300.0
+    elif norm_q in mni_low:
+        score += 340.0
+    elif norm_q in loc_norm:
+        score += 120.0
+
+    # Check stripped parenthetical exact match e.g. "Kangla Fort (West Gate)" vs "kangla fort"
+    primary_base = _normalize_search_text(re.sub(r"\([^)]*\)", " ", item.get("primaryName", "")))
+    if primary_base == norm_q and primary_norm != norm_q:
+        score += 820.0
+
+    # Length-tightness bonus so "Imphal" / "Imphal Airport" beats "Some Long Random Name Imphal"
+    if primary_norm and (norm_q in primary_norm or any(tok in primary_norm for tok in core_tokens)):
+        score += min(65.0, (len(norm_q) / max(len(primary_norm), len(norm_q))) * 65.0)
+
+    if core_tokens:
+        prefix_hits = sum(
+            1 for tok in core_tokens
+            if any(w.startswith(tok) for w in primary_words)
+            or any(w.startswith(tok) for w in hay_words)
+        )
+        substr_hits = sum(1 for tok in core_tokens if tok in hay_norm)
+        if prefix_hits == len(core_tokens):
+            score += 420.0
+        elif substr_hits == len(core_tokens):
+            score += 290.0
+        else:
+            score += prefix_hits * 70.0 + substr_hits * 35.0
+
+    if phon_tokens:
+        p_primary_hits = sum(
+            1 for pt in phon_tokens
+            if pt and any(pw.startswith(pt) for pw in _phonetic_search_text(primary_norm).split())
+        )
+        p_prefix_hits = sum(
+            1 for pt in phon_tokens
+            if pt and any(pw.startswith(pt) for pw in phon_words)
+        )
+        if p_primary_hits == len(phon_tokens):
+            score += 310.0
+        elif p_prefix_hits == len(phon_tokens):
+            score += 210.0
+        else:
+            score += p_prefix_hits * 45.0
+
+    # Bounded fuzzy edit distance bonus when exact/prefix wasn't strong
+    if score < 350.0 and core_tokens:
+        fuzzy_bonus = 0.0
+        primary_word_set = primary_words[:6]
+        alt_word_set = alt_norm.split()[:6]
+        for tok in core_tokens:
+            if len(tok) < 3:
+                continue
+            max_d = 1 if len(tok) <= 4 else 2
+            best_d = max_d + 1
+            in_primary = False
+            for w in primary_word_set:
+                if len(w) < 2:
+                    continue
+                d = _bounded_edit_distance(tok, w, max_d)
+                if d < best_d:
+                    best_d = d
+                    in_primary = True
+                    if d == 0:
+                        break
+            if best_d > 1:
+                for w in alt_word_set:
+                    if len(w) < 2:
+                        continue
+                    d = _bounded_edit_distance(tok, w, max_d)
+                    if d < best_d:
+                        best_d = d
+                        in_primary = False
+                        if d == 0:
+                            break
+            if best_d == 1:
+                tight = in_primary and (len(tok) / max(len(primary_norm), len(tok)) >= 0.7)
+                fuzzy_bonus += 320.0 if tight else (185.0 if in_primary else 120.0)
+            elif best_d == 2:
+                fuzzy_bonus += 130.0 if in_primary else 60.0
+        score += fuzzy_bonus
+
+    if score <= 0.0:
+        return 0.0
+
+    # Curated local landmarks (with pickup tips & Meitei names) get a moderate priority boost
+    if item.get("source") == "local":
+        score += 75.0
+
+    cat_bonus = {
+        "CITY": 42.0,
+        "AIRPORT": 40.0,
+        "TOWN": 28.0,
+        "HOSPITAL": 16.0,
+        "MARKET": 14.0,
+        "TRANSIT": 12.0,
+    }.get(item.get("category", ""), 0.0)
+    score += cat_bonus
+
+    score += float(item.get("_priority", 50)) * 1.15
+    # Slight tie-breaker toward Imphal center so Imphal results rank ahead of distant homonyms
+    dist_km = straight_distance_m(config.IMPHAL_CENTER_LAT, config.IMPHAL_CENTER_LNG, float(item["lat"]), float(item["lng"])) / 1000.0
+    score += max(0.0, 20.0 - min(20.0, dist_km * 0.2))
+    return score
+
+
+def _search_manipur_places_db(raw_query: str, limit: int = 25) -> list[dict]:
+    norm_q = _normalize_search_text(raw_query)
+    if len(norm_q) < 2:
+        return []
+    pconn = _open_places_db()
+    if pconn is None:
+        return []
+
+    raw_tokens = norm_q.split()
+    core_tokens = [t for t in raw_tokens if t not in _SEARCH_QUALIFIERS] or raw_tokens
+    phon_tokens = [_phonetic_search_word(t) for t in core_tokens if len(t) >= 2]
+
+    rows_by_id: dict[str, sqlite3.Row] = {}
+    try:
+        # Stage 1: FTS5 prefix search across name + alt_names + locality + phonetic_key
+        fts_parts = []
+        for t in core_tokens:
+            ft = _fts_token(t)
+            pt = _fts_token(_phonetic_search_word(t))
+            if ft and pt and pt != ft:
+                fts_parts.append(f"({ft} OR phonetic_key:{pt})")
+            elif ft:
+                fts_parts.append(ft)
+        if fts_parts:
+            fts_q = " AND ".join(fts_parts)
+            for row in pconn.execute(
+                """SELECT p.* FROM places_fts f
+                   JOIN places p ON p.rowid = f.rowid
+                   WHERE places_fts MATCH ?
+                   ORDER BY p.priority DESC
+                   LIMIT 160""",
+                (fts_q,),
+            ).fetchall():
+                rows_by_id[row["id"]] = row
+
+        # Stage 2: Trigram substring search (great for mid-word matches)
+        if len(norm_q) >= 3 and len(rows_by_id) < 35:
+            tri_tok = re.sub(r"[^a-z0-9 ]", "", " ".join(core_tokens)).strip()
+            if len(tri_tok) >= 3:
+                try:
+                    for row in pconn.execute(
+                        """SELECT p.* FROM places_trigram t
+                           JOIN places p ON p.rowid = t.rowid
+                           WHERE places_trigram MATCH ?
+                           ORDER BY p.priority DESC
+                           LIMIT 100""",
+                        (f'"{tri_tok}"',),
+                    ).fetchall():
+                        rows_by_id[row["id"]] = row
+                except Exception:
+                    pass
+
+        # Stage 3: Broad OR FTS search for partial/multi-word queries with typos
+        if len(rows_by_id) < 12 and len(core_tokens) >= 1:
+            or_parts = []
+            for t in core_tokens:
+                if len(t) >= 3:
+                    or_parts.append(_fts_token(t))
+                    pt = _phonetic_search_word(t)
+                    if len(pt) >= 2:
+                        or_parts.append(f"phonetic_key:{_fts_token(pt)}")
+            if or_parts:
+                try:
+                    for row in pconn.execute(
+                        """SELECT p.* FROM places_fts f
+                           JOIN places p ON p.rowid = f.rowid
+                           WHERE places_fts MATCH ?
+                           ORDER BY p.priority DESC
+                           LIMIT 120""",
+                        (" OR ".join(or_parts),),
+                    ).fetchall():
+                        rows_by_id[row["id"]] = row
+                except Exception:
+                    pass
+
+        # Always include major hubs (CITY/TOWN/AIRPORT — ~50 rows) for single-token typo resilience
+        if len(core_tokens) == 1 and len(core_tokens[0]) >= 3:
+            for row in pconn.execute(
+                "SELECT * FROM places WHERE category IN ('CITY', 'TOWN', 'AIRPORT')"
+            ).fetchall():
+                rows_by_id[row["id"]] = row
+
+        # Stage 4: Prefix LIKE scan for nasty single-word typos (e.g. "impal", "airpot", "bshnpur")
+        if len(rows_by_id) < 12:
+            t0 = core_tokens[0]
+            if len(t0) >= 3:
+                p0 = _phonetic_search_word(t0)
+                likes = {f"{t0[:2]}%"}
+                if len(p0) >= 2:
+                    likes.add(f"{p0[:2]}%")
+                for lk in list(likes)[:2]:
+                    for row in pconn.execute(
+                        """SELECT * FROM places
+                           WHERE norm_name LIKE ? OR phonetic_key LIKE ?
+                           ORDER BY priority DESC
+                           LIMIT 180""",
+                        (lk, lk),
+                    ).fetchall():
+                        rows_by_id[row["id"]] = row
+    except Exception:
+        return []
+    finally:
+        pconn.close()
+
+    scored: list[tuple[float, dict]] = []
+    for r in rows_by_id.values():
+        alts = [a.strip() for a in (r["alt_names"] or "").split(",") if a.strip()]
+        item = {
+            "id": r["id"],
+            "locality": r["locality"],
+            "primaryName": r["primary_name"],
+            "nameMni": r["name_mni"] or r["primary_name"],
+            "altSpellings": alts,
+            "pickupTip": "",
+            "lat": float(r["lat"]),
+            "lng": float(r["lng"]),
+            "category": r["category"],
+            "source": "osm",
+            "_priority": int(r["priority"]),
+            "_phoneticKey": r["phonetic_key"] or "",
+        }
+        sc = _score_place_match(item, norm_q, core_tokens, phon_tokens)
+        if sc > 0.0:
+            scored.append((sc, item))
+
+    scored.sort(key=lambda pair: -pair[0])
+    out = []
+    for _, item in scored[:limit]:
+        out.append({k: v for k, v in item.items() if not k.startswith("_")})
+    return out
+
+
+def _reverse_manipur_places_db(lat: float, lng: float, max_dist_m: int = 220) -> dict | None:
+    pconn = _open_places_db()
+    if pconn is None:
+        return None
+    d_lat = max_dist_m / 111000.0 + 0.0005
+    d_lng = max_dist_m / 100000.0 + 0.0005
+    try:
+        rows = pconn.execute(
+            """SELECT primary_name, name_mni, locality, category, lat, lng, priority
+               FROM places
+               WHERE lat BETWEEN ? AND ? AND lng BETWEEN ? AND ?
+               LIMIT 120""",
+            (lat - d_lat, lat + d_lat, lng - d_lng, lng + d_lng),
+        ).fetchall()
+    except Exception:
+        return None
+    finally:
+        pconn.close()
+
+    best = None
+    best_dist = None
+    for r in rows:
+        dm = straight_distance_m(lat, lng, float(r["lat"]), float(r["lng"]))
+        if dm <= max_dist_m:
+            # Prefer closer POI, slight preference for higher-priority landmarks/roads over tiny shops
+            eff = dm - min(35, int(r["priority"]) * 0.35)
+            if best is None or eff < best[0]:
+                best = (eff, dm, r)
+                best_dist = dm
+    if best is None:
+        return None
+    _, dm, r = best
+    name = r["primary_name"]
+    loc = r["locality"] or ""
+    loc_short = loc.split(",")[0].strip() if loc else ""
+    label = f"{name}, {loc_short}" if loc_short and loc_short.lower() != name.lower() else name
+    return {
+        "label": label,
+        "labelMni": r["name_mni"] or label,
+        "locality": loc,
+        "distanceM": best_dist,
+        "source": "osm",
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -1168,6 +1887,7 @@ def _handle_request_inner(method: str, path: str, qs: dict, headers: dict, raw_b
                 else "osm+local" if osm_on
                 else "local"
             )
+            places_cnt = _places_db_count(store)
             return ok({
                 "appName": config.APP_NAME,
                 "appVersion": config.APP_VERSION,
@@ -1182,6 +1902,9 @@ def _handle_request_inner(method: str, path: str, qs: dict, headers: dict, raw_b
                     "provider": provider,
                     "googlePlacesEnabled": google_on,
                     "osmSearchEnabled": osm_on,
+                    "osrmRoutingEnabled": _osrm_route_active(),
+                    "offlinePlacesEnabled": places_cnt > 0,
+                    "placesDbCount": places_cnt,
                     "landmarkCount": lm_count,
                 },
                 "commissionBps": config.COMMISSION_BPS,
@@ -1277,66 +2000,114 @@ def _handle_request_inner(method: str, path: str, qs: dict, headers: dict, raw_b
             return ok(zone, reload_info)
 
         if method == "GET" and path == "/api/v1/locations/search":
-            q = (qs.get("q", [""])[0] or "").strip().lower()
-            raw_tokens = [t for t in re.split(r"[\s,]+", q) if t]
-            qualifiers = {"village", "bazar", "bazaar", "market", "leikai", "colony", "town", "road", "manipur", "india"}
-            core_tokens = [t for t in raw_tokens if t not in qualifiers] or raw_tokens
+            q = (qs.get("q", [""])[0] or "").strip()
+            norm_q = _normalize_search_text(q)
+            raw_tokens = norm_q.split()
+            core_tokens = [t for t in raw_tokens if t not in _SEARCH_QUALIFIERS] or raw_tokens
+            phon_tokens = [_phonetic_search_word(t) for t in core_tokens if len(t) >= 2]
             rows = conn.execute("SELECT * FROM landmarks ORDER BY primary_name").fetchall()
-            matches = []
+            scored_local: list[tuple[float, dict]] = []
             for r in rows:
                 alts = json.loads(r["alt_spellings"])
-                hay = f"{r['primary_name']} {r['locality']} {r['name_mni']} {' '.join(alts)}".lower()
-                if not q or q in hay or all(tok in hay for tok in core_tokens):
-                    matches.append({
-                        "id": r["id"],
-                        "locality": r["locality"],
-                        "primaryName": r["primary_name"],
-                        "nameMni": r["name_mni"],
-                        "altSpellings": alts,
-                        "pickupTip": r["pickup_tip"],
-                        "lat": r["lat"],
-                        "lng": r["lng"],
-                        "category": r["category"],
-                        "source": "local",
-                    })
+                item = {
+                    "id": r["id"],
+                    "locality": r["locality"],
+                    "primaryName": r["primary_name"],
+                    "nameMni": r["name_mni"],
+                    "altSpellings": alts,
+                    "pickupTip": r["pickup_tip"],
+                    "lat": float(r["lat"]),
+                    "lng": float(r["lng"]),
+                    "category": r["category"],
+                    "source": "local",
+                    "_priority": 88,
+                }
+                if not norm_q:
+                    scored_local.append((88.0, item))
+                else:
+                    sc = _score_place_match(item, norm_q, core_tokens, phon_tokens)
+                    if sc >= 110.0:
+                        scored_local.append((sc, item))
+            scored_local.sort(key=lambda pair: -pair[0])
+            matches = [{k: v for k, v in item.items() if not k.startswith("_")} for _, item in scored_local]
+            top_local_score = scored_local[0][0] if scored_local else 0.0
+
+            offline_osm_used = False
             google_used = False
             osm_used = False
-            seen_names = {m["primaryName"].lower() for m in matches}
+            seen_norm_names = {_normalize_search_text(m["primaryName"]) for m in matches}
 
             def _merge_external(items: list[dict]) -> bool:
                 added = False
                 for g in items:
-                    gname = g["primaryName"].lower()
-                    is_dup = gname in seen_names or any(
-                        straight_distance_m(g["lat"], g["lng"], m["lat"], m["lng"]) <= 50
+                    gnorm = _normalize_search_text(g["primaryName"])
+                    is_dup = gnorm in seen_norm_names and any(
+                        straight_distance_m(g["lat"], g["lng"], m["lat"], m["lng"]) <= 350
                         for m in matches
+                        if _normalize_search_text(m["primaryName"]) == gnorm
                     )
                     if not is_dup:
+                        is_dup = any(
+                            straight_distance_m(g["lat"], g["lng"], m["lat"], m["lng"]) <= 50
+                            and (gnorm == _normalize_search_text(m["primaryName"]) or g.get("category") == m.get("category"))
+                            for m in matches
+                        )
+                    if not is_dup:
                         matches.append(g)
-                        seen_names.add(gname)
+                        seen_norm_names.add(gnorm)
                         added = True
                 return added
+
+            # Offline detailed Manipur OSM database (FTS5 + trigram + phonetic + fuzzy)
+            if q and len(norm_q) >= 2:
+                offline_items = _search_manipur_places_db(q, limit=28)
+                if _merge_external(offline_items):
+                    offline_osm_used = True
+
+            # Re-rank merged local + offline OSM results by true relevance
+            if norm_q and len(matches) > 1:
+                matches.sort(
+                    key=lambda m: -_score_place_match(
+                        {**m, "_priority": 88 if m.get("source") == "local" else m.get("_priority", 62)},
+                        norm_q,
+                        core_tokens,
+                        phon_tokens,
+                    )
+                )
 
             if q and len(q) >= 2 and _google_geo_active():
                 if _merge_external(_google_places_search(q, store)):
                     google_used = True
-            if q and len(q) >= 3 and len(matches) < 8 and _osm_geo_active():
+            if (
+                q
+                and len(norm_q) >= 3
+                and (len(matches) < 8 or (top_local_score < 400.0 and not offline_osm_used))
+                and _osm_geo_active()
+            ):
                 photon_items = _photon_search(q, store, conn)
                 if _merge_external(photon_items):
                     osm_used = True
                 if not photon_items and _merge_external(_osm_nominatim_search(q, store)):
                     osm_used = True
 
-            search_provider = (
-                "google+osm+local" if (google_used and osm_used)
-                else "google+local" if google_used
-                else "osm+local" if osm_used
-                else "local"
-            )
+            # Cap payload so mobile/desktop search stays instant even for broad terms
+            if norm_q and len(matches) > 35:
+                matches = matches[:35]
+
+            places_cnt = _places_db_count(store)
+            parts = []
+            if google_used:
+                parts.append("google")
+            if osm_used or offline_osm_used:
+                parts.append("osm")
+            parts.append("local")
+            search_provider = "+".join(parts)
             return ok({
                 "landmarks": matches,
                 "count": len(matches),
                 "provider": search_provider,
+                "offlinePlacesEnabled": places_cnt > 0,
+                "placesDbCount": places_cnt,
                 "googlePlacesEnabled": _google_geo_active(),
                 "osmSearchEnabled": _osm_geo_active(),
             }, reload_info)
@@ -1370,38 +2141,56 @@ def _handle_request_inner(method: str, path: str, qs: dict, headers: dict, raw_b
                 pickup_tip = nearest["pickup_tip"]
                 landmark_id = nearest["id"]
             else:
-                g_rev = _google_reverse_geocode(lat, lng, store)
-                o_rev = (
-                    None
-                    if g_rev
-                    else (_photon_reverse_geocode(lat, lng, store, conn) or _osm_reverse_geocode(lat, lng, store))
-                )
-                if g_rev:
-                    provider = "google"
-                    label = g_rev["label"]
-                    label_mni = g_rev["label"]
-                    locality = g_rev["locality"] or (nearest["locality"] if nearest and nearest_dist and nearest_dist <= 1500 else "")
-                    pickup_tip = nearest["pickup_tip"] if nearest and nearest_dist and nearest_dist <= 1500 else ""
-                    landmark_id = nearest["id"] if snapped else None
-                elif o_rev:
+                local_osm_rev = _reverse_manipur_places_db(lat, lng, max_dist_m=220)
+                if local_osm_rev:
                     provider = "osm"
-                    label = o_rev["label"]
-                    label_mni = o_rev["label"]
-                    locality = o_rev["locality"] or (nearest["locality"] if nearest and nearest_dist and nearest_dist <= 1500 else "")
+                    label = local_osm_rev["label"]
+                    label_mni = local_osm_rev["labelMni"]
+                    locality = local_osm_rev["locality"] or (nearest["locality"] if nearest and nearest_dist and nearest_dist <= 1500 else "")
                     pickup_tip = nearest["pickup_tip"] if nearest and nearest_dist and nearest_dist <= 1500 else ""
-                    landmark_id = nearest["id"] if snapped else None
-                elif nearest is not None and nearest_dist is not None and nearest_dist <= 1500:
-                    label = f"Near {nearest['primary_name']} ({nearest_dist} m)"
-                    label_mni = f"{nearest['name_mni']} ꯃꯅꯥꯛꯇ ({nearest_dist} m)"
-                    locality = nearest["locality"]
-                    pickup_tip = nearest["pickup_tip"]
                     landmark_id = nearest["id"] if snapped else None
                 else:
-                    label = f"Pinned location ({lat:.5f}, {lng:.5f})"
-                    label_mni = f"ꯄꯤꯟ ꯇꯧꯔꯕ ꯃꯐꯝ ({lat:.5f}, {lng:.5f})"
-                    locality = ""
-                    pickup_tip = ""
-                    landmark_id = None
+                    g_rev = _google_reverse_geocode(lat, lng, store)
+                    o_rev = (
+                        None
+                        if g_rev
+                        else (_photon_reverse_geocode(lat, lng, store, conn) or _osm_reverse_geocode(lat, lng, store))
+                    )
+                    if g_rev:
+                        provider = "google"
+                        label = g_rev["label"]
+                        label_mni = g_rev["label"]
+                        locality = g_rev["locality"] or (nearest["locality"] if nearest and nearest_dist and nearest_dist <= 1500 else "")
+                        pickup_tip = nearest["pickup_tip"] if nearest and nearest_dist and nearest_dist <= 1500 else ""
+                        landmark_id = nearest["id"] if snapped else None
+                    elif o_rev:
+                        provider = "osm"
+                        label = o_rev["label"]
+                        label_mni = o_rev["label"]
+                        locality = o_rev["locality"] or (nearest["locality"] if nearest and nearest_dist and nearest_dist <= 1500 else "")
+                        pickup_tip = nearest["pickup_tip"] if nearest and nearest_dist and nearest_dist <= 1500 else ""
+                        landmark_id = nearest["id"] if snapped else None
+                    elif nearest is not None and nearest_dist is not None and nearest_dist <= 1500:
+                        label = f"Near {nearest['primary_name']} ({nearest_dist} m)"
+                        label_mni = f"{nearest['name_mni']} ꯃꯅꯥꯛꯇ ({nearest_dist} m)"
+                        locality = nearest["locality"]
+                        pickup_tip = nearest["pickup_tip"]
+                        landmark_id = nearest["id"] if snapped else None
+                    else:
+                        near_osm = _reverse_manipur_places_db(lat, lng, max_dist_m=1500)
+                        if near_osm:
+                            provider = "osm"
+                            label = f"Near {near_osm['label']} ({near_osm['distanceM']} m)"
+                            label_mni = label
+                            locality = near_osm["locality"]
+                            pickup_tip = ""
+                            landmark_id = None
+                        else:
+                            label = f"Pinned location ({lat:.5f}, {lng:.5f})"
+                            label_mni = f"ꯄꯤꯟ ꯇꯧꯔꯕ ꯃꯐꯝ ({lat:.5f}, {lng:.5f})"
+                            locality = ""
+                            pickup_tip = ""
+                            landmark_id = None
 
             return ok({
                 "lat": round(lat, 6),
@@ -1415,6 +2204,29 @@ def _handle_request_inner(method: str, path: str, qs: dict, headers: dict, raw_b
                 "snapped": snapped,
                 "provider": provider,
             }, reload_info)
+
+        if method == "GET" and path == "/api/v1/locations/route":
+            try:
+                p_lat = float(qs.get("pickupLat", [None])[0])
+                p_lng = float(qs.get("pickupLng", [None])[0])
+                d_lat = float(qs.get("dropLat", [None])[0])
+                d_lng = float(qs.get("dropLng", [None])[0])
+            except (TypeError, ValueError):
+                return err(
+                    "INVALID_COORDS",
+                    "Valid numeric pickupLat, pickupLng, dropLat, and dropLng query params are required",
+                    400,
+                )
+            if not (
+                -90.0 <= p_lat <= 90.0
+                and -180.0 <= p_lng <= 180.0
+                and -90.0 <= d_lat <= 90.0
+                and -180.0 <= d_lng <= 180.0
+            ):
+                return err("INVALID_COORDS", "Coordinates out of range", 400)
+
+            route = get_shortest_road_route(p_lat, p_lng, d_lat, d_lng, store, conn)
+            return ok(route, reload_info)
 
         # ---- Feature-Flagged Phase 6 Services (Food / Parcel) ----
         if method == "GET" and path == "/api/v1/food/outlets":
@@ -1612,7 +2424,9 @@ def _handle_request_inner(method: str, path: str, qs: dict, headers: dict, raw_b
 
             p_label, p_lat, p_lng = resolve_point("pickup")
             d_label, d_lat, d_lng = resolve_point("drop")
-            dist_m = haversine_m(p_lat, p_lng, d_lat, d_lng)
+            route = get_shortest_road_route(p_lat, p_lng, d_lat, d_lng, store, conn)
+            dist_m = max(500, route["distanceM"])
+            route_eta_min = route["etaMin"] if route["isRoadRoute"] else max(3, int(dist_m / 450))
             raw_mult = float(body.get("multiplier", 1.0))
             flags = get_flags(conn)
 
@@ -1635,12 +2449,20 @@ def _handle_request_inner(method: str, path: str, qs: dict, headers: dict, raw_b
                     "label": rinfo["label"],
                     "labelMni": rinfo["label_mni"],
                     "distanceM": dist_m,
-                    "etaMin": max(3, int(dist_m / 450)),
+                    "etaMin": route_eta_min,
                     "totalPaise": total,
                     "breakdown": breakdown,
                     "expiresAt": expires,
                 })
-            return ok({"pickupLabel": p_label, "dropLabel": d_label, "distanceM": dist_m, "quotes": quotes}, reload_info)
+            return ok({
+                "pickupLabel": p_label,
+                "dropLabel": d_label,
+                "distanceM": dist_m,
+                "straightDistanceM": route["straightDistanceM"],
+                "distanceSource": route["provider"],
+                "isRoadRoute": route["isRoadRoute"],
+                "quotes": quotes,
+            }, reload_info)
 
         # ---- Book Ride (Idempotent!) ----
         if method == "POST" and path == "/api/v1/rides":
@@ -2295,7 +3117,8 @@ def _handle_request_inner(method: str, path: str, qs: dict, headers: dict, raw_b
                 return err("FORBIDDEN", "Only OPS_AGENT or SUPER_ADMIN can create phone-assisted bookings", 403)
             p_lm = conn.execute("SELECT * FROM landmarks WHERE id=?", (body.get("pickupLandmarkId", "lm-kangla"),)).fetchone()
             d_lm = conn.execute("SELECT * FROM landmarks WHERE id=?", (body.get("dropLandmarkId", "lm-airport"),)).fetchone()
-            dist_m = haversine_m(p_lm["lat"], p_lm["lng"], d_lm["lat"], d_lm["lng"])
+            route = get_shortest_road_route(float(p_lm["lat"]), float(p_lm["lng"]), float(d_lm["lat"]), float(d_lm["lng"]), store, conn)
+            dist_m = max(500, route["distanceM"])
             vcat = body.get("vehicleCategory", "AUTO")
             total, bd, _ = calculate_fare(vcat, dist_m, 1.0)
             now = db.utc_now_iso()

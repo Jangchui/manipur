@@ -185,6 +185,7 @@ class _DropPinScreenState extends State<DropPinScreen> {
             children: [
               TileLayer(
                 urlTemplate: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+                maxNativeZoom: 19,
                 userAgentPackageName: 'com.manipur.superapp.customer',
               ),
               MarkerLayer(
