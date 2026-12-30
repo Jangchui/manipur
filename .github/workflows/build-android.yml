@@ -14,6 +14,8 @@ jobs:
   build-apks:
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    permissions:
+      contents: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -65,3 +67,22 @@ jobs:
           name: manipur-partner-apk
           path: apps/provider-app/build/app/outputs/flutter-apk/app-release.apk
           retention-days: 30
+
+      - name: Rename APKs for Release
+        run: |
+          cp apps/customer-app/build/app/outputs/flutter-apk/app-release.apk manipur-customer.apk
+          cp apps/provider-app/build/app/outputs/flutter-apk/app-release.apk manipur-partner.apk
+
+      - name: Publish to GitHub Releases (latest)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: Manipur Super-App APKs (Latest)
+          body: |
+            - **manipur-customer.apk** — Customer app (Rides, Food, Parcel)
+            - **manipur-partner.apk** — Single unified Partner app (auto-routes `provider1` Driver, `provider2` Restaurant Portal, `provider3` Parcel Courier)
+            - Tap the **Server URL** button on the login screen to enter your HTTPS tunnel URL for cellular data testing.
+          files: |
+            manipur-customer.apk
+            manipur-partner.apk
+          make_latest: "true"
