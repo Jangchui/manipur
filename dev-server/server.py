@@ -258,6 +258,9 @@ class ManipurHandler(BaseHTTPRequestHandler):
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type, Idempotency-Key, Accept-Language, X-App-Version")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, PATCH, PUT, DELETE, OPTIONS")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
         if extra_headers:
             for k, v in extra_headers.items():
                 self.send_header(k, v)
@@ -280,12 +283,34 @@ class ManipurHandler(BaseHTTPRequestHandler):
             elif clean_path == "/workbench":
                 html_name = "index.html"
         if html_name is not None:
+            is_ext = any(
+                (self.headers.get(h) or "").strip()
+                for h in ("CF-Connecting-IP", "CF-Ray", "X-Forwarded-For", "X-Real-IP", "Forwarded", "X-Forwarded-Host")
+            )
+            if is_ext:
+                self._send_bytes(
+                    403,
+                    "application/json; charset=utf-8",
+                    b'{"error":{"code":"FORBIDDEN","message":"Admin console is restricted to localhost on the host PC."}}',
+                )
+                return
             html_file = PUBLIC_DIR / html_name
             body = html_file.read_bytes() if html_file.exists() else f"<h1>{html_name} missing</h1>".encode("utf-8")
             self._send_bytes(200, "text/html; charset=utf-8", body)
             return
 
         if method == "GET" and clean_path == "/api/v1/server/status":
+            is_ext = any(
+                (self.headers.get(h) or "").strip()
+                for h in ("CF-Connecting-IP", "CF-Ray", "X-Forwarded-For", "X-Real-IP", "Forwarded", "X-Forwarded-Host")
+            )
+            if is_ext:
+                self._send_bytes(
+                    403,
+                    "application/json; charset=utf-8",
+                    b'{"error":{"code":"FORBIDDEN","message":"Server status is restricted to localhost on the host PC."}}',
+                )
+                return
             t0 = time.monotonic()
             try:
                 payload = {"data": build_server_status()}

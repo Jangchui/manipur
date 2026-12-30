@@ -330,10 +330,11 @@ class _LoginScreenState extends State<LoginScreen> {
                               final changed = await showServerUrlDialog(context, widget.api);
                               if (changed && mounted) setState(() {});
                             },
-                            icon: const Icon(Icons.dns_outlined, size: 15, color: ManipurTheme.muted),
+                            icon: const Icon(Icons.dns_outlined, size: 15, color: ManipurTheme.primaryBlue),
                             label: Text(
-                              widget.api.baseUrl,
-                              style: const TextStyle(fontSize: 11.5, color: ManipurTheme.muted),
+                              'Server: ${widget.api.baseUrl} (tap to change)',
+                              textAlign: TextAlign.center,
+                              style: const TextStyle(fontSize: 11.5, color: ManipurTheme.primaryBlue, fontWeight: FontWeight.w600),
                             ),
                           ),
                         ),

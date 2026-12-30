@@ -2675,12 +2675,66 @@ def handle_request(method: str, raw_path: str, headers: dict, raw_body: bytes, r
         raise
 
 
+# Per-IP sliding-window rate limiter for auth endpoints over public tunnels
+_AUTH_RATE_BUCKETS: dict[str, list[float]] = {}
+_AUTH_RATE_LOCK = threading.Lock()
+_AUTH_RATE_LIMIT = 15       # max requests
+_AUTH_RATE_WINDOW_S = 60.0  # per 60 seconds
+
+
+def _client_ip_from_headers(headers: dict) -> str:
+    low = {str(k).lower(): str(v) for k, v in (headers or {}).items()}
+    for h in ("cf-connecting-ip", "x-real-ip", "x-forwarded-for"):
+        val = low.get(h, "").strip()
+        if val:
+            return val.split(",")[0].strip()
+    return "local"
+
+
+def _is_external_request(headers: dict) -> bool:
+    low = {str(k).lower(): str(v) for k, v in (headers or {}).items()}
+    return any(
+        low.get(h, "").strip()
+        for h in ("cf-connecting-ip", "cf-ray", "x-forwarded-for", "x-real-ip", "forwarded", "x-forwarded-host")
+    )
+
+
+def _check_auth_rate_limit(headers: dict) -> bool:
+    ip = _client_ip_from_headers(headers)
+    if ip == "local":
+        return True
+    now_m = time.monotonic()
+    with _AUTH_RATE_LOCK:
+        bucket = _AUTH_RATE_BUCKETS.get(ip, [])
+        bucket = [t for t in bucket if now_m - t < _AUTH_RATE_WINDOW_S]
+        if len(bucket) >= _AUTH_RATE_LIMIT:
+            _AUTH_RATE_BUCKETS[ip] = bucket
+            return False
+        bucket.append(now_m)
+        _AUTH_RATE_BUCKETS[ip] = bucket
+    return True
+
+
 def _handle_request_inner(method: str, path: str, qs: dict, headers: dict, raw_body: bytes, body: dict, reload_info: dict, store: dict):
     conn = db.get_conn()
     try:
         db.ensure_migrations(conn)
         if path == "/favicon.ico":
             return 204, {}
+        # Enforce public-tunnel boundary: Admin & server-status endpoints are LOCALHOST-ONLY
+        if _is_external_request(headers) and (
+            path.startswith("/api/v1/admin/") or path == "/api/v1/server/status"
+        ):
+            return err("FORBIDDEN", "Admin endpoints are restricted to localhost on the host PC.", 403)
+        # Rate-limit login / OTP / signup endpoints against brute-force attacks
+        if method == "POST" and path in (
+            "/api/v1/auth/login",
+            "/api/v1/auth/otp/request",
+            "/api/v1/auth/otp/verify",
+            "/api/v1/merchant/signup",
+        ):
+            if not _check_auth_rate_limit(headers):
+                return err("RATE_LIMITED", "Too many authentication attempts. Please wait 60 seconds.", 429)
         # ---- Health & Live Hot-Reload Pulse ----
         if method == "GET" and path == "/api/v1/health":
             return ok({

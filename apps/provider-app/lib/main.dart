@@ -791,7 +791,7 @@ class _ManipurProviderAppState extends State<ManipurProviderApp> {
                 },
               );
             }
-            return _buildLoginScreen(s);
+            return _buildLoginScreen(shellCtx, s);
           }
           if (_isMerchant) {
             return MerchantPortalShell(
@@ -808,7 +808,7 @@ class _ManipurProviderAppState extends State<ManipurProviderApp> {
     );
   }
 
-  Widget _buildLoginScreen(ManipurStrings s) {
+  Widget _buildLoginScreen(BuildContext shellCtx, ManipurStrings s) {
     return Scaffold(
       backgroundColor: ManipurTheme.surface,
       body: SingleChildScrollView(
@@ -952,13 +952,14 @@ class _ManipurProviderAppState extends State<ManipurProviderApp> {
                         Center(
                           child: TextButton.icon(
                             onPressed: () async {
-                              final changed = await showServerUrlDialog(context, _api);
+                              final changed = await showServerUrlDialog(shellCtx, _api);
                               if (changed && mounted) setState(() {});
                             },
-                            icon: const Icon(Icons.dns_outlined, size: 15, color: ManipurTheme.muted),
+                            icon: const Icon(Icons.dns_outlined, size: 15, color: ManipurTheme.primaryBlue),
                             label: Text(
-                              _api.baseUrl,
-                              style: const TextStyle(fontSize: 11.5, color: ManipurTheme.muted),
+                              'Server: ${_api.baseUrl} (tap to change)',
+                              textAlign: TextAlign.center,
+                              style: const TextStyle(fontSize: 11.5, color: ManipurTheme.primaryBlue, fontWeight: FontWeight.w600),
                             ),
                           ),
                         ),
