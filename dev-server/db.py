@@ -103,7 +103,8 @@ CREATE TABLE IF NOT EXISTS providers (
   lng REAL NOT NULL,
   cash_owed_paise INTEGER NOT NULL DEFAULT 0,
   rating_avg REAL NOT NULL DEFAULT 4.9,
-  zone_code TEXT NOT NULL REFERENCES service_zones(code)
+  zone_code TEXT NOT NULL REFERENCES service_zones(code),
+  provider_type TEXT NOT NULL DEFAULT 'DRIVER'
 );
 
 CREATE TABLE IF NOT EXISTS fare_quotes (
@@ -333,6 +334,102 @@ CREATE TABLE IF NOT EXISTS otp_challenges (
   consumed_at TEXT,
   created_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS outlets (
+  id TEXT PRIMARY KEY,
+  owner_user_id TEXT NOT NULL,
+  name TEXT NOT NULL,
+  cuisine TEXT DEFAULT '',
+  description TEXT DEFAULT '',
+  address_text TEXT DEFAULT '',
+  lat REAL NOT NULL DEFAULT 24.8074,
+  lng REAL NOT NULL DEFAULT 93.9410,
+  zone_code TEXT NOT NULL DEFAULT 'IMPHAL_CORE',
+  fssai_number TEXT DEFAULT '',
+  fssai_expires_at TEXT,
+  fssai_status TEXT NOT NULL DEFAULT 'PENDING' CHECK (fssai_status IN ('PENDING','APPROVED','REJECTED')),
+  is_open INTEGER NOT NULL DEFAULT 1,
+  open_time TEXT NOT NULL DEFAULT '09:00',
+  close_time TEXT NOT NULL DEFAULT '21:30',
+  default_prep_minutes INTEGER NOT NULL DEFAULT 20,
+  packaging_paise INTEGER NOT NULL DEFAULT 1000,
+  status TEXT NOT NULL DEFAULT 'DRAFT' CHECK (status IN ('DRAFT','LIVE','SUSPENDED')),
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS menu_items (
+  id TEXT PRIMARY KEY,
+  outlet_id TEXT NOT NULL REFERENCES outlets(id),
+  category TEXT NOT NULL DEFAULT 'Main Course',
+  name TEXT NOT NULL,
+  description TEXT DEFAULT '',
+  price_paise INTEGER NOT NULL,
+  is_veg INTEGER NOT NULL DEFAULT 0,
+  in_stock INTEGER NOT NULL DEFAULT 1,
+  prep_minutes INTEGER NOT NULL DEFAULT 15,
+  sort_order INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS food_orders (
+  id TEXT PRIMARY KEY,
+  order_code TEXT UNIQUE NOT NULL,
+  customer_id TEXT NOT NULL,
+  outlet_id TEXT NOT NULL REFERENCES outlets(id),
+  provider_id TEXT,
+  zone_code TEXT NOT NULL DEFAULT 'IMPHAL_CORE',
+  status TEXT NOT NULL,
+  delivery_label TEXT NOT NULL,
+  delivery_lat REAL NOT NULL,
+  delivery_lng REAL NOT NULL,
+  delivery_note TEXT DEFAULT '',
+  payment_mode TEXT NOT NULL DEFAULT 'CASH',
+  payment_status TEXT NOT NULL DEFAULT 'PENDING',
+  subtotal_paise INTEGER NOT NULL,
+  packaging_paise INTEGER NOT NULL,
+  delivery_fee_paise INTEGER NOT NULL,
+  gst_paise INTEGER NOT NULL,
+  commission_paise INTEGER NOT NULL,
+  merchant_net_paise INTEGER NOT NULL,
+  driver_earnings_paise INTEGER NOT NULL,
+  total_paise INTEGER NOT NULL,
+  estimated_prep_min INTEGER NOT NULL DEFAULT 20,
+  confirmed_prep_min INTEGER,
+  promised_prep_at TEXT,
+  dispatch_after_at TEXT,
+  pickup_otp TEXT NOT NULL,
+  reject_reason TEXT DEFAULT '',
+  accepted_at TEXT,
+  ready_at TEXT,
+  picked_up_at TEXT,
+  delivered_at TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS food_order_items (
+  id TEXT PRIMARY KEY,
+  food_order_id TEXT NOT NULL REFERENCES food_orders(id),
+  menu_item_id TEXT NOT NULL,
+  item_name_snapshot TEXT NOT NULL,
+  qty INTEGER NOT NULL,
+  unit_price_paise INTEGER NOT NULL,
+  prep_minutes_snapshot INTEGER NOT NULL,
+  line_total_paise INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS food_delivery_offers (
+  id TEXT PRIMARY KEY,
+  food_order_id TEXT NOT NULL REFERENCES food_orders(id),
+  provider_id TEXT NOT NULL REFERENCES providers(id),
+  status TEXT NOT NULL CHECK (status IN ('SENT','ACCEPTED','DECLINED','EXPIRED','CANCELLED')),
+  offered_earnings_paise INTEGER NOT NULL,
+  expires_at TEXT NOT NULL,
+  responded_at TEXT,
+  created_at TEXT NOT NULL
+);
 """
 
 def hash_password(password: str, salt: str | None = None) -> str:
@@ -352,7 +449,7 @@ def verify_password(password: str, stored: str | None) -> bool:
     return hmac.compare_digest(computed, expected)
 
 
-MIGRATION_VERSION = 7
+MIGRATION_VERSION = 11
 _MIGRATED_DBS: dict[str, int] = {}
 
 
@@ -360,7 +457,7 @@ def ensure_default_credentials(conn: sqlite3.Connection) -> None:
     now = utc_now_iso()
     accounts = [
         ("usr-cred-admin", "admin", "admin", "admin", "Admin", "SUPER_ADMIN"),
-        ("usr-cred-provider", "provider", "provider", "provider", "Provider", "PROVIDER"),
+        ("usr-cred-provider", "provider1", "provider1", "provider1", "Provider 1 (Delivery)", "PROVIDER"),
         ("usr-cred-customer", "customer", "customer", "customer", "Customer", "CUSTOMER"),
     ]
     for uid, phone_key, username, password, full_name, role in accounts:
@@ -377,8 +474,8 @@ def ensure_default_credentials(conn: sqlite3.Connection) -> None:
                 (username, hash_password(password), role, row["id"]),
             )
 
-    # Ensure the 'provider' login has a linked APPROVED provider profile & ledger accounts
-    prov_user = conn.execute("SELECT id, full_name, phone_e164 FROM users WHERE username='provider'").fetchone()
+    # Ensure the 'provider1' delivery login has a linked APPROVED provider profile & ledger accounts
+    prov_user = conn.execute("SELECT id, full_name, phone_e164 FROM users WHERE username='provider1' OR id='usr-cred-provider'").fetchone()
     has_zone = conn.execute("SELECT 1 FROM service_zones WHERE code='IMPHAL_CORE'").fetchone()
     if prov_user and has_zone:
         pid = "drv-provider"
@@ -477,6 +574,7 @@ def ensure_migrations(conn: sqlite3.Connection) -> None:
             conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {col_def}")
 
     add_col_if_missing("providers", "last_location_at", "TEXT")
+    add_col_if_missing("providers", "provider_type", "TEXT NOT NULL DEFAULT 'DRIVER'")
     add_col_if_missing("ride_bookings", "rating_tags_json", "TEXT DEFAULT '[]'")
     add_col_if_missing("ride_bookings", "cash_collected_paise", "INTEGER")
     add_col_if_missing("incidents", "acked_by", "TEXT")
@@ -486,14 +584,155 @@ def ensure_migrations(conn: sqlite3.Connection) -> None:
     add_col_if_missing("data_requests", "resolved_at", "TEXT")
     add_col_if_missing("users", "username", "TEXT")
     add_col_if_missing("users", "password_hash", "TEXT")
+    add_col_if_missing("outlets", "open_time", "TEXT NOT NULL DEFAULT '09:00'")
+    add_col_if_missing("outlets", "close_time", "TEXT NOT NULL DEFAULT '21:30'")
     conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username ON users(username) WHERE username IS NOT NULL")
-    conn.execute("""
+    conn.executescript("""
       CREATE TABLE IF NOT EXISTS geo_cache (
         cache_key TEXT PRIMARY KEY,
         kind TEXT NOT NULL,
         payload_json TEXT NOT NULL,
         updated_at TEXT NOT NULL
-      )
+      );
+      CREATE TABLE IF NOT EXISTS outlets (
+        id TEXT PRIMARY KEY,
+        owner_user_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        cuisine TEXT DEFAULT '',
+        description TEXT DEFAULT '',
+        address_text TEXT DEFAULT '',
+        lat REAL NOT NULL DEFAULT 24.8074,
+        lng REAL NOT NULL DEFAULT 93.9410,
+        zone_code TEXT NOT NULL DEFAULT 'IMPHAL_CORE',
+        fssai_number TEXT DEFAULT '',
+        fssai_expires_at TEXT,
+        fssai_status TEXT NOT NULL DEFAULT 'PENDING' CHECK (fssai_status IN ('PENDING','APPROVED','REJECTED')),
+        is_open INTEGER NOT NULL DEFAULT 1,
+        default_prep_minutes INTEGER NOT NULL DEFAULT 20,
+        packaging_paise INTEGER NOT NULL DEFAULT 1000,
+        status TEXT NOT NULL DEFAULT 'DRAFT' CHECK (status IN ('DRAFT','LIVE','SUSPENDED')),
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS menu_items (
+        id TEXT PRIMARY KEY,
+        outlet_id TEXT NOT NULL REFERENCES outlets(id),
+        category TEXT NOT NULL DEFAULT 'Main Course',
+        name TEXT NOT NULL,
+        description TEXT DEFAULT '',
+        price_paise INTEGER NOT NULL,
+        is_veg INTEGER NOT NULL DEFAULT 0,
+        in_stock INTEGER NOT NULL DEFAULT 1,
+        prep_minutes INTEGER NOT NULL DEFAULT 15,
+        sort_order INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS food_orders (
+        id TEXT PRIMARY KEY,
+        order_code TEXT UNIQUE NOT NULL,
+        customer_id TEXT NOT NULL,
+        outlet_id TEXT NOT NULL REFERENCES outlets(id),
+        provider_id TEXT,
+        zone_code TEXT NOT NULL DEFAULT 'IMPHAL_CORE',
+        status TEXT NOT NULL,
+        delivery_label TEXT NOT NULL,
+        delivery_lat REAL NOT NULL,
+        delivery_lng REAL NOT NULL,
+        delivery_note TEXT DEFAULT '',
+        payment_mode TEXT NOT NULL DEFAULT 'CASH',
+        payment_status TEXT NOT NULL DEFAULT 'PENDING',
+        subtotal_paise INTEGER NOT NULL,
+        packaging_paise INTEGER NOT NULL,
+        delivery_fee_paise INTEGER NOT NULL,
+        gst_paise INTEGER NOT NULL,
+        commission_paise INTEGER NOT NULL,
+        merchant_net_paise INTEGER NOT NULL,
+        driver_earnings_paise INTEGER NOT NULL,
+        total_paise INTEGER NOT NULL,
+        estimated_prep_min INTEGER NOT NULL DEFAULT 20,
+        confirmed_prep_min INTEGER,
+        promised_prep_at TEXT,
+        dispatch_after_at TEXT,
+        pickup_otp TEXT NOT NULL,
+        reject_reason TEXT DEFAULT '',
+        accepted_at TEXT,
+        ready_at TEXT,
+        picked_up_at TEXT,
+        delivered_at TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS food_order_items (
+        id TEXT PRIMARY KEY,
+        food_order_id TEXT NOT NULL REFERENCES food_orders(id),
+        menu_item_id TEXT NOT NULL,
+        item_name_snapshot TEXT NOT NULL,
+        qty INTEGER NOT NULL,
+        unit_price_paise INTEGER NOT NULL,
+        prep_minutes_snapshot INTEGER NOT NULL,
+        line_total_paise INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS food_delivery_offers (
+        id TEXT PRIMARY KEY,
+        food_order_id TEXT NOT NULL REFERENCES food_orders(id),
+        provider_id TEXT NOT NULL REFERENCES providers(id),
+        status TEXT NOT NULL CHECK (status IN ('SENT','ACCEPTED','DECLINED','EXPIRED','CANCELLED')),
+        offered_earnings_paise INTEGER NOT NULL,
+        expires_at TEXT NOT NULL,
+        responded_at TEXT,
+        created_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS parcel_orders (
+        id TEXT PRIMARY KEY,
+        order_code TEXT UNIQUE NOT NULL,
+        customer_id TEXT NOT NULL,
+        provider_id TEXT,
+        zone_code TEXT NOT NULL DEFAULT 'IMPHAL_CORE',
+        status TEXT NOT NULL,
+        pickup_label TEXT NOT NULL,
+        pickup_lat REAL NOT NULL,
+        pickup_lng REAL NOT NULL,
+        sender_name TEXT NOT NULL DEFAULT '',
+        sender_phone TEXT NOT NULL DEFAULT '',
+        pickup_note TEXT DEFAULT '',
+        drop_label TEXT NOT NULL,
+        drop_lat REAL NOT NULL,
+        drop_lng REAL NOT NULL,
+        recipient_name TEXT NOT NULL DEFAULT '',
+        recipient_phone TEXT NOT NULL DEFAULT '',
+        drop_note TEXT DEFAULT '',
+        package_size TEXT NOT NULL DEFAULT 'SMALL',
+        package_desc TEXT DEFAULT '',
+        weight_kg REAL NOT NULL DEFAULT 1.0,
+        distance_m INTEGER NOT NULL DEFAULT 1000,
+        payment_mode TEXT NOT NULL DEFAULT 'CASH',
+        payment_status TEXT NOT NULL DEFAULT 'PENDING',
+        base_paise INTEGER NOT NULL,
+        distance_paise INTEGER NOT NULL,
+        subtotal_paise INTEGER NOT NULL,
+        gst_paise INTEGER NOT NULL,
+        commission_paise INTEGER NOT NULL,
+        driver_earnings_paise INTEGER NOT NULL,
+        total_paise INTEGER NOT NULL,
+        pickup_otp TEXT NOT NULL,
+        delivery_otp TEXT NOT NULL,
+        accepted_at TEXT,
+        picked_up_at TEXT,
+        delivered_at TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS parcel_delivery_offers (
+        id TEXT PRIMARY KEY,
+        parcel_order_id TEXT NOT NULL REFERENCES parcel_orders(id),
+        provider_id TEXT NOT NULL REFERENCES providers(id),
+        status TEXT NOT NULL CHECK (status IN ('SENT','ACCEPTED','DECLINED','EXPIRED','CANCELLED')),
+        offered_earnings_paise INTEGER NOT NULL,
+        expires_at TEXT NOT NULL,
+        responded_at TEXT,
+        created_at TEXT NOT NULL
+      );
     """)
     if conn.execute("SELECT 1 FROM service_zones WHERE code='IMPHAL_CORE'").fetchone():
         for lm in IMPHAL_LANDMARKS:

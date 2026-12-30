@@ -4,8 +4,11 @@ Edit this file and SAVE — changes apply on the next HTTP request with zero res
 """
 
 import base64
+import csv
 import hashlib
+import heapq
 import hmac
+import io
 import json
 import math
 import os
@@ -13,6 +16,7 @@ import re
 import secrets
 import shutil
 import sqlite3
+import struct
 import sys
 import threading
 import time
@@ -747,6 +751,416 @@ def _osrm_shortest_road_route(
     return dict(data)
 
 
+# ---------------------------------------------------------------------------
+# Local GeoPackage Vector Map & Offline A* Shortest-Road-Distance Router
+# Reads dev-server/data/manipur_map.db (built by scripts/import_gpkg_map.py)
+# ---------------------------------------------------------------------------
+
+def _map_db_path() -> Path:
+    return Path(__file__).resolve().parent / "data" / "manipur_map.db"
+
+
+def _open_map_db() -> sqlite3.Connection | None:
+    p = _map_db_path()
+    if not p.exists():
+        return None
+    try:
+        conn = sqlite3.connect(f"file:{p}?mode=ro", uri=True, timeout=3.0)
+        conn.row_factory = sqlite3.Row
+        return conn
+    except Exception:
+        return None
+
+
+def _gpkg_map_meta(store: dict) -> dict:
+    p = _map_db_path()
+    if not p.exists():
+        return {}
+    try:
+        mtime_ns = p.stat().st_mtime_ns
+    except OSError:
+        return {}
+    with store["lock"]:
+        cached = store.get("gpkgMapMeta")
+        if cached and cached.get("mtimeNs") == mtime_ns:
+            return dict(cached["meta"])
+    mconn = _open_map_db()
+    if mconn is None:
+        return {}
+    meta: dict = {}
+    try:
+        for k, v in mconn.execute("SELECT key, value FROM meta"):
+            if k == "bbox":
+                try:
+                    meta[k] = json.loads(v)
+                except Exception:
+                    meta[k] = None
+            elif k in ("features_count", "labels_count", "graph_nodes", "graph_edges"):
+                try:
+                    meta[k] = int(v)
+                except ValueError:
+                    meta[k] = 0
+            else:
+                meta[k] = v
+    except Exception:
+        meta = {}
+    finally:
+        mconn.close()
+    with store["lock"]:
+        store["gpkgMapMeta"] = {"mtimeNs": mtime_ns, "meta": meta}
+    return dict(meta)
+
+
+def _gpkg_graph_active() -> bool:
+    return bool(getattr(config, "GPKG_ROUTING_ENABLED", True)) and _map_db_path().exists()
+
+
+def _gpkg_map_active() -> bool:
+    return bool(getattr(config, "GPKG_MAP_ENABLED", True)) and _map_db_path().exists()
+
+
+def _get_gpkg_graph(store: dict) -> dict | None:
+    p = _map_db_path()
+    if not p.exists():
+        return None
+    try:
+        mtime_ns = p.stat().st_mtime_ns
+    except OSError:
+        return None
+    with store["lock"]:
+        g = store.get("gpkgGraph")
+        if g and g.get("mtimeNs") == mtime_ns:
+            return g
+    mconn = _open_map_db()
+    if mconn is None:
+        return None
+    try:
+        nodes: dict[int, tuple[float, float]] = {}
+        cells: dict[tuple[int, int], list[int]] = {}
+        for nid, lat, lng, cy, cx in mconn.execute(
+            "SELECT id, lat, lng, cell_y, cell_x FROM graph_nodes"
+        ):
+            nodes[int(nid)] = (float(lat), float(lng))
+            cells.setdefault((int(cy), int(cx)), []).append(int(nid))
+        adj: dict[int, list[tuple[int, int, float, int, int]]] = {}
+        for eid, u, v, dist_m, speed_mps, oneway in mconn.execute(
+            "SELECT id, u, v, dist_m, speed_mps, oneway FROM graph_edges"
+        ):
+            eu, ev, ed, ei = int(u), int(v), int(dist_m), int(eid)
+            sp = max(1.0, float(speed_mps))
+            adj.setdefault(eu, []).append((ev, ed, sp, ei, 0))
+            if not oneway:
+                adj.setdefault(ev, []).append((eu, ed, sp, ei, 1))
+        if not nodes or not adj:
+            return None
+        g = {
+            "mtimeNs": mtime_ns,
+            "nodes": nodes,
+            "cells": cells,
+            "adj": adj,
+        }
+    except Exception:
+        return None
+    finally:
+        mconn.close()
+    with store["lock"]:
+        store["gpkgGraph"] = g
+    return g
+
+
+def _snap_to_gpkg_node(graph: dict, lat: float, lng: float, max_dist_m: float = 2500.0) -> tuple[int, float]:
+    nodes = graph["nodes"]
+    cells = graph["cells"]
+    cy = int(math.floor(lat * 100.0))
+    cx = int(math.floor(lng * 100.0))
+    best_nid = -1
+    best_d = 1e18
+    # Search rings 0..3 (~0..3.5 km) and stop early once clearly closest
+    for ring in range(0, 4):
+        for dy in range(-ring, ring + 1):
+            for dx in range(-ring, ring + 1):
+                if ring > 0 and max(abs(dy), abs(dx)) != ring:
+                    continue
+                for nid in cells.get((cy + dy, cx + dx), ()):
+                    nlat, nlng = nodes[nid]
+                    d = float(straight_distance_m(lat, lng, nlat, nlng))
+                    if d < best_d:
+                        best_d = d
+                        best_nid = nid
+        if best_nid >= 0 and best_d <= (ring * 900.0 + 300.0):
+            break
+    if best_nid < 0 or best_d > max_dist_m:
+        return -1, best_d
+    return best_nid, best_d
+
+
+def _unpack_blob_latlng(blob: bytes, scale: float = 1_000_000.0, decimals: int = 5) -> list[list[float]]:
+    if not blob:
+        return []
+    return [
+        [round(lat_i / scale, decimals), round(lng_i / scale, decimals)]
+        for lat_i, lng_i in struct.iter_unpack("<ii", blob)
+    ]
+
+
+def _gpkg_shortest_road_route(
+    p_lat: float,
+    p_lng: float,
+    d_lat: float,
+    d_lng: float,
+    store: dict,
+    conn: sqlite3.Connection | None = None,
+) -> dict | None:
+    if not _gpkg_graph_active():
+        return None
+    ckey = _route_cache_key("gpkg_route", p_lat, p_lng, d_lat, d_lng)
+    now_m = time.monotonic()
+    with store["lock"]:
+        cache = store.setdefault("routeCache", {})
+        cached = cache.get(ckey)
+        if cached and now_m - cached["ts"] < _ROUTE_CACHE_TTL_SEC:
+            return dict(cached["data"])
+
+    graph = _get_gpkg_graph(store)
+    if graph is None:
+        return None
+
+    # Quick bbox check with small tolerance (~2.5 km) so out-of-extract trips fall through cleanly
+    meta = _gpkg_map_meta(store)
+    bbox = meta.get("bbox")
+    if isinstance(bbox, dict):
+        pad = 0.025
+        if not (
+            bbox["minLat"] - pad <= p_lat <= bbox["maxLat"] + pad
+            and bbox["minLng"] - pad <= p_lng <= bbox["maxLng"] + pad
+            and bbox["minLat"] - pad <= d_lat <= bbox["maxLat"] + pad
+            and bbox["minLng"] - pad <= d_lng <= bbox["maxLng"] + pad
+        ):
+            return None
+
+    start_id, start_snap_m = _snap_to_gpkg_node(graph, p_lat, p_lng)
+    goal_id, goal_snap_m = _snap_to_gpkg_node(graph, d_lat, d_lng)
+    if start_id < 0 or goal_id < 0:
+        return None
+
+    nodes = graph["nodes"]
+    adj = graph["adj"]
+    if start_id == goal_id:
+        straight_m = straight_distance_m(p_lat, p_lng, d_lat, d_lng)
+        data = _route_payload(
+            p_lat, p_lng, d_lat, d_lng,
+            points=[[round(p_lat, 6), round(p_lng, 6)], [round(d_lat, 6), round(d_lng, 6)]],
+            distance_m=straight_m,
+            duration_s=max(30, int(round(straight_m / 6.5))),
+            provider="gpkg",
+            is_road_route=True,
+            alternatives_considered=1,
+        )
+        return data
+
+    glat, glng = nodes[goal_id]
+    pq: list[tuple[float, float, int]] = [(float(straight_distance_m(nodes[start_id][0], nodes[start_id][1], glat, glng)), 0.0, start_id)]
+    best: dict[int, float] = {start_id: 0.0}
+    prev: dict[int, tuple[int, int, int, int, float]] = {}
+    found = False
+    expansions = 0
+    max_expansions = 250000
+
+    while pq and expansions < max_expansions:
+        _, du, u = heapq.heappop(pq)
+        if u == goal_id:
+            found = True
+            break
+        if du > best.get(u, 1e18):
+            continue
+        expansions += 1
+        for v, w, sp, eid, rev in adj.get(u, ()):
+            nd = du + w
+            if nd < best.get(v, 1e18):
+                best[v] = nd
+                prev[v] = (u, eid, rev, w, sp)
+                nlat, nlng = nodes[v]
+                h = float(straight_distance_m(nlat, nlng, glat, glng))
+                heapq.heappush(pq, (nd + h, nd, v))
+
+    if not found:
+        return None
+
+    edge_steps: list[tuple[int, int]] = []
+    dur_s = (start_snap_m + goal_snap_m) / 6.0
+    cur = goal_id
+    while cur in prev:
+        pu, eid, rev, w, sp = prev[cur]
+        edge_steps.append((eid, rev))
+        dur_s += w / sp
+        cur = pu
+    edge_steps.reverse()
+
+    # Fetch exact edge geometries from manipur_map.db
+    mconn = _open_map_db()
+    if mconn is None:
+        return None
+    pts_by_eid: dict[int, list[list[float]]] = {}
+    try:
+        unique_eids = list({eid for eid, _ in edge_steps})
+        for i in range(0, len(unique_eids), 400):
+            chunk = unique_eids[i : i + 400]
+            placeholders = ",".join("?" for _ in chunk)
+            for row in mconn.execute(
+                f"SELECT id, pts_blob FROM graph_edges WHERE id IN ({placeholders})",
+                chunk,
+            ):
+                pts_by_eid[int(row["id"])] = _unpack_blob_latlng(row["pts_blob"], decimals=6)
+    finally:
+        mconn.close()
+
+    route_pts: list[list[float]] = [[round(p_lat, 6), round(p_lng, 6)]]
+    for eid, rev in edge_steps:
+        seg = pts_by_eid.get(eid)
+        if not seg:
+            continue
+        ordered = list(reversed(seg)) if rev else seg
+        for pt in ordered:
+            if not route_pts or route_pts[-1] != pt:
+                route_pts.append(pt)
+    end_pt = [round(d_lat, 6), round(d_lng, 6)]
+    if not route_pts or route_pts[-1] != end_pt:
+        route_pts.append(end_pt)
+
+    total_dist_m = int(round(best[goal_id] + start_snap_m + goal_snap_m))
+    data = _route_payload(
+        p_lat, p_lng, d_lat, d_lng,
+        points=route_pts,
+        distance_m=max(1, total_dist_m),
+        duration_s=max(30, int(round(dur_s))),
+        provider="gpkg",
+        is_road_route=True,
+        alternatives_considered=1,
+    )
+    if conn is not None:
+        _geo_db_cache_put(conn, ckey, "ROUTE", data)
+    with store["lock"]:
+        cache = store.setdefault("routeCache", {})
+        if len(cache) > 250:
+            cache.clear()
+        cache[ckey] = {"ts": now_m, "data": data}
+    return dict(data)
+
+
+def get_gpkg_map_features(
+    min_lat: float,
+    min_lng: float,
+    max_lat: float,
+    max_lng: float,
+    zoom: float,
+    store: dict,
+) -> dict:
+    """Return zoom-filtered vector polygons, roads, waterways, and labels from manipur_map.db."""
+    meta = _gpkg_map_meta(store)
+    if not _gpkg_map_active():
+        return {
+            "source": "gpkg",
+            "available": False,
+            "zoom": zoom,
+            "bounds": meta.get("bbox"),
+            "polygons": [],
+            "lines": [],
+            "labels": [],
+        }
+
+    # Quantize slightly to maximize in-memory caching for nearby pans
+    z_q = round(max(8.0, min(19.0, float(zoom))) * 2.0) / 2.0
+    mconn = _open_map_db()
+    if mconn is None:
+        return {
+            "source": "gpkg",
+            "available": False,
+            "zoom": z_q,
+            "bounds": meta.get("bbox"),
+            "polygons": [],
+            "lines": [],
+            "labels": [],
+        }
+
+    polygons: list[dict] = []
+    lines: list[dict] = []
+    labels: list[dict] = []
+
+    poly_cap = 1600 if z_q >= 14.5 else (900 if z_q >= 12.5 else 450)
+    line_cap = 2200 if z_q >= 14.0 else (1400 if z_q >= 12.0 else 800)
+
+    try:
+        poly_rows = mconn.execute(
+            """
+            SELECT layer, kind, coords_blob
+            FROM features
+            WHERE layer IN ('wood', 'landuse', 'park', 'aeroway', 'amenity', 'water', 'building')
+              AND min_zoom <= ?
+              AND max_lat >= ? AND min_lat <= ?
+              AND max_lng >= ? AND min_lng <= ?
+            ORDER BY z_order ASC, area_rank DESC
+            LIMIT ?
+            """,
+            (z_q, min_lat, max_lat, min_lng, max_lng, poly_cap),
+        ).fetchall()
+        for r in poly_rows:
+            pts = _unpack_blob_latlng(r["coords_blob"], decimals=5)
+            if len(pts) >= 3:
+                polygons.append({"l": r["layer"], "k": r["kind"], "p": pts})
+
+        line_rows = mconn.execute(
+            """
+            SELECT layer, kind, coords_blob
+            FROM features
+            WHERE layer IN ('waterway', 'road')
+              AND min_zoom <= ?
+              AND max_lat >= ? AND min_lat <= ?
+              AND max_lng >= ? AND min_lng <= ?
+            ORDER BY z_order DESC
+            LIMIT ?
+            """,
+            (z_q, min_lat, max_lat, min_lng, max_lng, line_cap),
+        ).fetchall()
+        # Draw lower-priority roads/waterways first, major highways on top
+        for r in reversed(line_rows):
+            pts = _unpack_blob_latlng(r["coords_blob"], decimals=5)
+            if len(pts) >= 2:
+                lines.append({"l": r["layer"], "k": r["kind"], "p": pts})
+
+        lbl_rows = mconn.execute(
+            """
+            SELECT name, kind, lat, lng, priority
+            FROM labels
+            WHERE min_zoom <= ?
+              AND lat BETWEEN ? AND ?
+              AND lng BETWEEN ? AND ?
+            ORDER BY priority DESC
+            LIMIT 55
+            """,
+            (z_q, min_lat, max_lat, min_lng, max_lng),
+        ).fetchall()
+        for r in lbl_rows:
+            labels.append({
+                "n": r["name"],
+                "k": r["kind"],
+                "lat": round(float(r["lat"]), 5),
+                "lng": round(float(r["lng"]), 5),
+                "p": int(r["priority"]),
+            })
+    finally:
+        mconn.close()
+
+    return {
+        "source": "gpkg",
+        "available": True,
+        "zoom": z_q,
+        "bounds": meta.get("bbox"),
+        "polygons": polygons,
+        "lines": lines,
+        "labels": labels,
+    }
+
+
 def get_shortest_road_route(
     p_lat: float,
     p_lng: float,
@@ -772,9 +1186,19 @@ def get_shortest_road_route(
     if g_route is not None:
         return g_route
 
+    if getattr(config, "GPKG_ROUTING_PRIMARY", True):
+        local_route = _gpkg_shortest_road_route(p_lat, p_lng, d_lat, d_lng, store, conn)
+        if local_route is not None:
+            return local_route
+
     o_route = _osrm_shortest_road_route(p_lat, p_lng, d_lat, d_lng, store, conn)
     if o_route is not None:
         return o_route
+
+    if not getattr(config, "GPKG_ROUTING_PRIMARY", True):
+        local_route = _gpkg_shortest_road_route(p_lat, p_lng, d_lat, d_lng, store, conn)
+        if local_route is not None:
+            return local_route
 
     est_m = haversine_m(p_lat, p_lng, d_lat, d_lng)
     est_dur_s = max(60, int(round(est_m / 7.5)))
@@ -1758,6 +2182,405 @@ def post_ride_ledger(conn: sqlite3.Connection, booking: sqlite3.Row, actor_id: s
     return journal_id
 
 
+def _iso_after_minutes(minutes: float) -> str:
+    return (datetime.now(timezone.utc) + timedelta(minutes=max(0.0, minutes))).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _estimate_food_prep_minutes(items_with_qty: list[tuple[int, int]], active_preparing: int, default_prep: int) -> int:
+    if not items_with_qty:
+        return max(5, int(default_prep or 20))
+    max_item_prep = max(max(5, int(p or default_prep or 15)) for p, _ in items_with_qty)
+    total_qty = sum(max(1, int(q)) for _, q in items_with_qty)
+    qty_buffer = max(0, (total_qty - 1) // 3) * 2
+    load_buffer = min(15, max(0, int(active_preparing)) * 3)
+    return max(5, min(120, max_item_prep + qty_buffer + load_buffer))
+
+
+def _estimate_driver_to_outlet_min(conn: sqlite3.Connection, lat: float, lng: float) -> int:
+    rows = conn.execute(
+        """SELECT lat, lng FROM providers
+           WHERE verification_status='APPROVED' AND is_online=1 AND current_status='IDLE'
+           AND cash_owed_paise < ?""",
+        (config.MAX_CASH_OWED_PAISE,),
+    ).fetchall()
+    if not rows:
+        return 6
+    best_m = min(straight_distance_m(lat, lng, float(r["lat"]), float(r["lng"])) for r in rows)
+    return max(2, min(25, int(round(best_m / 350.0))))
+
+
+def _calculate_food_quote(items: list[dict], outlet: sqlite3.Row, dist_m: int, active_preparing: int) -> dict:
+    subtotal = sum(int(i["unitPricePaise"]) * int(i["qty"]) for i in items)
+    packaging = int(outlet["packaging_paise"] if outlet["packaging_paise"] is not None else config.FOOD_DEFAULT_PACKAGING_PAISE)
+    extra_m = max(0, int(dist_m) - int(config.FOOD_DELIVERY_BASE_DIST_M))
+    delivery_fee = int(config.FOOD_DELIVERY_BASE_PAISE) + int(round((extra_m / 1000.0) * int(config.FOOD_DELIVERY_PER_KM_PAISE)))
+    taxable = subtotal + packaging + delivery_fee
+    gst_paise = (taxable * int(config.GST_9_5_BPS) + 5000) // 10000
+    total_paise = taxable + gst_paise
+    commission_paise = (subtotal * int(config.FOOD_COMMISSION_BPS) + 5000) // 10000
+    merchant_net_paise = max(0, subtotal + packaging - commission_paise)
+    driver_earnings_paise = delivery_fee
+    prep_min = _estimate_food_prep_minutes(
+        [(int(i["prepMinutes"]), int(i["qty"])) for i in items],
+        active_preparing,
+        int(outlet["default_prep_minutes"] or 20),
+    )
+    travel_min = max(4, int(round(max(800, dist_m) / 350.0)))
+    return {
+        "subtotalPaise": subtotal,
+        "packagingPaise": packaging,
+        "deliveryFeePaise": delivery_fee,
+        "gstPaise": gst_paise,
+        "totalPaise": total_paise,
+        "commissionPaise": commission_paise,
+        "merchantNetPaise": merchant_net_paise,
+        "driverEarningsPaise": driver_earnings_paise,
+        "estimatedPrepMin": prep_min,
+        "estimatedTravelMin": travel_min,
+        "estimatedDeliveryMin": prep_min + travel_min,
+    }
+
+
+def _row_to_outlet(r: sqlite3.Row, conn: sqlite3.Connection | None = None) -> dict:
+    item_count = 0
+    if conn is not None:
+        item_count = conn.execute(
+            "SELECT COUNT(*) FROM menu_items WHERE outlet_id=? AND in_stock=1",
+            (r["id"],),
+        ).fetchone()[0]
+    return {
+        "id": r["id"],
+        "ownerUserId": r["owner_user_id"],
+        "name": r["name"],
+        "cuisine": r["cuisine"] or "",
+        "description": r["description"] or "",
+        "addressText": r["address_text"] or "",
+        "lat": float(r["lat"]),
+        "lng": float(r["lng"]),
+        "zoneCode": r["zone_code"],
+        "fssaiNumber": r["fssai_number"] or "",
+        "fssaiExpiresAt": r["fssai_expires_at"],
+        "fssaiStatus": r["fssai_status"],
+        "isOpen": bool(r["is_open"]),
+        "openTime": (r["open_time"] if "open_time" in r.keys() else "09:00") or "09:00",
+        "closeTime": (r["close_time"] if "close_time" in r.keys() else "21:30") or "21:30",
+        "defaultPrepMinutes": int(r["default_prep_minutes"] or 20),
+        "packagingPaise": int(r["packaging_paise"] or 0),
+        "status": r["status"],
+        "inStockItemCount": int(item_count),
+        "createdAt": r["created_at"],
+        "updatedAt": r["updated_at"],
+    }
+
+
+def _row_to_menu_item(r: sqlite3.Row) -> dict:
+    return {
+        "id": r["id"],
+        "outletId": r["outlet_id"],
+        "category": r["category"],
+        "name": r["name"],
+        "description": r["description"] or "",
+        "pricePaise": int(r["price_paise"]),
+        "isVeg": bool(r["is_veg"]),
+        "inStock": bool(r["in_stock"]),
+        "prepMinutes": int(r["prep_minutes"] or 15),
+        "sortOrder": int(r["sort_order"] or 0),
+    }
+
+
+def _row_to_food_order(r: sqlite3.Row, conn: sqlite3.Connection) -> dict:
+    outlet = conn.execute("SELECT id, name, address_text, lat, lng, cuisine FROM outlets WHERE id=?", (r["outlet_id"],)).fetchone()
+    items = [
+        {
+            "id": it["id"],
+            "menuItemId": it["menu_item_id"],
+            "name": it["item_name_snapshot"],
+            "qty": int(it["qty"]),
+            "unitPricePaise": int(it["unit_price_paise"]),
+            "prepMinutes": int(it["prep_minutes_snapshot"]),
+            "lineTotalPaise": int(it["line_total_paise"]),
+        }
+        for it in conn.execute("SELECT * FROM food_order_items WHERE food_order_id=?", (r["id"],)).fetchall()
+    ]
+    driver = None
+    if r["provider_id"]:
+        p = conn.execute(
+            "SELECT id, provider_code, full_name, phone_e164, vehicle_category, plate_number, vehicle_model, rating_avg, lat, lng FROM providers WHERE id=?",
+            (r["provider_id"],),
+        ).fetchone()
+        if p:
+            driver = dict(p)
+    return {
+        "id": r["id"],
+        "orderCode": r["order_code"],
+        "customerId": r["customer_id"],
+        "outletId": r["outlet_id"],
+        "outletName": outlet["name"] if outlet else "Restaurant",
+        "outletAddress": outlet["address_text"] if outlet else "",
+        "outletLat": float(outlet["lat"]) if outlet else 24.8074,
+        "outletLng": float(outlet["lng"]) if outlet else 93.9410,
+        "status": r["status"],
+        "deliveryLabel": r["delivery_label"],
+        "deliveryLat": float(r["delivery_lat"]),
+        "deliveryLng": float(r["delivery_lng"]),
+        "deliveryNote": r["delivery_note"] or "",
+        "paymentMode": r["payment_mode"],
+        "paymentStatus": r["payment_status"],
+        "subtotalPaise": int(r["subtotal_paise"]),
+        "packagingPaise": int(r["packaging_paise"]),
+        "deliveryFeePaise": int(r["delivery_fee_paise"]),
+        "gstPaise": int(r["gst_paise"]),
+        "commissionPaise": int(r["commission_paise"]),
+        "merchantNetPaise": int(r["merchant_net_paise"]),
+        "driverEarningsPaise": int(r["driver_earnings_paise"]),
+        "totalPaise": int(r["total_paise"]),
+        "estimatedPrepMin": int(r["estimated_prep_min"]),
+        "confirmedPrepMin": r["confirmed_prep_min"],
+        "promisedPrepAt": r["promised_prep_at"],
+        "dispatchAfterAt": r["dispatch_after_at"],
+        "pickupOtp": r["pickup_otp"],
+        "rejectReason": r["reject_reason"] or "",
+        "items": items,
+        "driver": driver,
+        "acceptedAt": r["accepted_at"],
+        "readyAt": r["ready_at"],
+        "pickedUpAt": r["picked_up_at"],
+        "deliveredAt": r["delivered_at"],
+        "createdAt": r["created_at"],
+        "updatedAt": r["updated_at"],
+    }
+
+
+def _fan_out_food_offers(conn: sqlite3.Connection, order_row: sqlite3.Row, now_iso: str) -> int:
+    if order_row["provider_id"]:
+        return 0
+    existing = conn.execute(
+        "SELECT COUNT(*) FROM food_delivery_offers WHERE food_order_id=? AND status='SENT' AND expires_at >= ?",
+        (order_row["id"], now_iso),
+    ).fetchone()[0]
+    if existing > 0:
+        return int(existing)
+    candidates = conn.execute(
+        """SELECT id FROM providers
+           WHERE verification_status='APPROVED' AND is_online=1 AND current_status='IDLE'
+           AND provider_type='DRIVER' AND cash_owed_paise < ?""",
+        (config.MAX_CASH_OWED_PAISE,),
+    ).fetchall()
+    exp_iso = (datetime.now(timezone.utc) + timedelta(seconds=int(config.FOOD_OFFER_TTL_SECONDS))).strftime("%Y-%m-%dT%H:%M:%SZ")
+    sent = 0
+    for c in candidates:
+        conn.execute(
+            """INSERT INTO food_delivery_offers
+               (id, food_order_id, provider_id, status, offered_earnings_paise, expires_at, created_at)
+               VALUES (?, ?, ?, 'SENT', ?, ?, ?)""",
+            (db.new_id(), order_row["id"], c["id"], int(order_row["driver_earnings_paise"]), exp_iso, now_iso),
+        )
+        sent += 1
+    if sent > 0 and order_row["status"] == "ACCEPTED_PREPARING":
+        conn.execute(
+            "UPDATE food_orders SET status='OFFERING_DRIVER', updated_at=? WHERE id=?",
+            (now_iso, order_row["id"]),
+        )
+        log_status(conn, "FOOD_ORDER", order_row["id"], "ACCEPTED_PREPARING", "OFFERING_DRIVER", "SYSTEM")
+    return sent
+
+
+def _sweep_and_dispatch_food_orders(conn: sqlite3.Connection, now_iso: str) -> None:
+    conn.execute(
+        "UPDATE food_delivery_offers SET status='EXPIRED', responded_at=? WHERE status='SENT' AND expires_at < ?",
+        (now_iso, now_iso),
+    )
+    due = conn.execute(
+        """SELECT * FROM food_orders
+           WHERE status IN ('ACCEPTED_PREPARING', 'OFFERING_DRIVER')
+           AND provider_id IS NULL
+           AND dispatch_after_at IS NOT NULL
+           AND dispatch_after_at <= ?""",
+        (now_iso,),
+    ).fetchall()
+    for o in due:
+        _fan_out_food_offers(conn, o, now_iso)
+
+
+def _ensure_food_ledger_accounts(conn: sqlite3.Connection, outlet_id: str, outlet_name: str, provider_id: str) -> None:
+    conn.execute(
+        "INSERT OR IGNORE INTO ledger_accounts (code, owner_type, account_type, name) VALUES (?, 'MERCHANT', 'LIABILITY', ?)",
+        (f"MERCHANT_PAYABLE:{outlet_id}", f"Earnings Payable — {outlet_name}"),
+    )
+    conn.execute(
+        "INSERT OR IGNORE INTO ledger_accounts (code, owner_type, account_type, name) VALUES ('PLATFORM_REVENUE', 'PLATFORM', 'REVENUE', 'Platform Commission')",
+    )
+    conn.execute(
+        "INSERT OR IGNORE INTO ledger_accounts (code, owner_type, account_type, name) VALUES ('GST_9_5_PAYABLE', 'TAX_AUTHORITY', 'LIABILITY', 'Section 9(5) GST Payable')",
+    )
+    conn.execute(
+        "INSERT OR IGNORE INTO ledger_accounts (code, owner_type, account_type, name) VALUES (?, 'PROVIDER', 'LIABILITY', 'Provider Earnings Payable')",
+        (f"PROVIDER_PAYABLE:{provider_id}",),
+    )
+    conn.execute(
+        "INSERT OR IGNORE INTO ledger_accounts (code, owner_type, account_type, name) VALUES (?, 'PROVIDER', 'ASSET', 'Provider Cash In Hand')",
+        (f"PROVIDER_CASH_IN_HAND:{provider_id}",),
+    )
+
+
+def _calculate_parcel_quote(size_code: str, dist_m: int) -> dict:
+    tiers = config.PARCEL_SIZE_TIERS
+    code = size_code.upper() if size_code and size_code.upper() in tiers else "SMALL"
+    spec = tiers[code]
+    safe_dist_m = max(500, int(dist_m))
+    base_paise = int(spec["base_paise"])
+    extra_m = max(0, safe_dist_m - int(config.PARCEL_BASE_DIST_M))
+    distance_paise = int(round((extra_m / 1000.0) * int(spec["per_km_paise"])))
+    subtotal_paise = base_paise + distance_paise
+    gst_paise = (subtotal_paise * int(config.GST_9_5_BPS) + 5000) // 10000
+    total_paise = subtotal_paise + gst_paise
+    commission_paise = (subtotal_paise * int(config.PARCEL_COMMISSION_BPS) + 5000) // 10000
+    driver_earnings_paise = max(0, subtotal_paise - commission_paise)
+    eta_min = max(8, int(round(max(1000, safe_dist_m) / 350.0)) + 6)
+    return {
+        "packageSize": code,
+        "label": spec["label"],
+        "weightHint": spec["weightHint"],
+        "maxWeightKg": float(spec["maxWeightKg"]),
+        "distanceM": safe_dist_m,
+        "basePaise": base_paise,
+        "distancePaise": distance_paise,
+        "subtotalPaise": subtotal_paise,
+        "gstPaise": gst_paise,
+        "commissionPaise": commission_paise,
+        "driverEarningsPaise": driver_earnings_paise,
+        "totalPaise": total_paise,
+        "estimatedMinutes": eta_min,
+    }
+
+
+def _row_to_parcel_order(r: sqlite3.Row, conn: sqlite3.Connection) -> dict:
+    driver = None
+    if r["provider_id"]:
+        p = conn.execute(
+            "SELECT id, provider_code, full_name, phone_e164, vehicle_category, plate_number, vehicle_model, lat, lng, rating_avg FROM providers WHERE id=?",
+            (r["provider_id"],),
+        ).fetchone()
+        if p:
+            driver = dict(p)
+    return {
+        "id": r["id"],
+        "orderCode": r["order_code"],
+        "customerId": r["customer_id"],
+        "providerId": r["provider_id"],
+        "driver": driver,
+        "zoneCode": r["zone_code"],
+        "status": r["status"],
+        "pickupLabel": r["pickup_label"],
+        "pickupLat": float(r["pickup_lat"]),
+        "pickupLng": float(r["pickup_lng"]),
+        "senderName": r["sender_name"] or "",
+        "senderPhone": r["sender_phone"] or "",
+        "pickupNote": r["pickup_note"] or "",
+        "dropLabel": r["drop_label"],
+        "dropLat": float(r["drop_lat"]),
+        "dropLng": float(r["drop_lng"]),
+        "recipientName": r["recipient_name"] or "",
+        "recipientPhone": r["recipient_phone"] or "",
+        "dropNote": r["drop_note"] or "",
+        "packageSize": r["package_size"],
+        "packageDesc": r["package_desc"] or "",
+        "weightKg": float(r["weight_kg"] or 1.0),
+        "distanceM": int(r["distance_m"] or 0),
+        "paymentMode": r["payment_mode"],
+        "paymentStatus": r["payment_status"],
+        "basePaise": int(r["base_paise"]),
+        "distancePaise": int(r["distance_paise"]),
+        "subtotalPaise": int(r["subtotal_paise"]),
+        "gstPaise": int(r["gst_paise"]),
+        "commissionPaise": int(r["commission_paise"]),
+        "driverEarningsPaise": int(r["driver_earnings_paise"]),
+        "totalPaise": int(r["total_paise"]),
+        "pickupOtp": r["pickup_otp"],
+        "deliveryOtp": r["delivery_otp"],
+        "acceptedAt": r["accepted_at"],
+        "pickedUpAt": r["picked_up_at"],
+        "deliveredAt": r["delivered_at"],
+        "createdAt": r["created_at"],
+        "updatedAt": r["updated_at"],
+    }
+
+
+def _fan_out_parcel_offers(conn: sqlite3.Connection, order_row: sqlite3.Row, now_iso: str) -> int:
+    if order_row["provider_id"]:
+        return 0
+    existing = conn.execute(
+        "SELECT COUNT(*) FROM parcel_delivery_offers WHERE parcel_order_id=? AND status='SENT' AND expires_at >= ?",
+        (order_row["id"], now_iso),
+    ).fetchone()[0]
+    if existing > 0:
+        return int(existing)
+    candidates = conn.execute(
+        """SELECT id FROM providers
+           WHERE verification_status='APPROVED' AND is_online=1 AND current_status='IDLE'
+           AND provider_type='COURIER' AND cash_owed_paise < ?""",
+        (config.MAX_CASH_OWED_PAISE,),
+    ).fetchall()
+    exp_iso = (datetime.now(timezone.utc) + timedelta(seconds=int(config.PARCEL_OFFER_TTL_SECONDS))).strftime("%Y-%m-%dT%H:%M:%SZ")
+    sent = 0
+    for c in candidates:
+        conn.execute(
+            """INSERT INTO parcel_delivery_offers
+               (id, parcel_order_id, provider_id, status, offered_earnings_paise, expires_at, created_at)
+               VALUES (?, ?, ?, 'SENT', ?, ?, ?)""",
+            (db.new_id(), order_row["id"], c["id"], int(order_row["driver_earnings_paise"]), exp_iso, now_iso),
+        )
+        sent += 1
+    if sent > 0 and order_row["status"] == "REQUESTED":
+        conn.execute(
+            "UPDATE parcel_orders SET status='OFFERING_DRIVER', updated_at=? WHERE id=?",
+            (now_iso, order_row["id"]),
+        )
+        log_status(conn, "PARCEL_ORDER", order_row["id"], "REQUESTED", "OFFERING_DRIVER", "SYSTEM")
+    return sent
+
+
+def _sweep_parcel_offers(conn: sqlite3.Connection, now_iso: str) -> None:
+    conn.execute(
+        "UPDATE parcel_delivery_offers SET status='EXPIRED', responded_at=? WHERE status='SENT' AND expires_at < ?",
+        (now_iso, now_iso),
+    )
+    unassigned = conn.execute(
+        """SELECT * FROM parcel_orders
+           WHERE status='OFFERING_DRIVER' AND provider_id IS NULL""",
+    ).fetchall()
+    for po in unassigned:
+        live_offers = conn.execute(
+            "SELECT COUNT(*) FROM parcel_delivery_offers WHERE parcel_order_id=? AND status='SENT' AND expires_at >= ?",
+            (po["id"], now_iso),
+        ).fetchone()[0]
+        if live_offers == 0:
+            sent = _fan_out_parcel_offers(conn, po, now_iso)
+            if sent == 0:
+                conn.execute(
+                    "UPDATE parcel_orders SET status='NO_PROVIDER_AVAILABLE', updated_at=? WHERE id=?",
+                    (now_iso, po["id"]),
+                )
+                log_status(conn, "PARCEL_ORDER", po["id"], "OFFERING_DRIVER", "NO_PROVIDER_AVAILABLE", "SYSTEM")
+
+
+def _ensure_parcel_ledger_accounts(conn: sqlite3.Connection, provider_id: str) -> None:
+    conn.execute(
+        "INSERT OR IGNORE INTO ledger_accounts (code, owner_type, account_type, name) VALUES ('PLATFORM_REVENUE', 'PLATFORM', 'REVENUE', 'Platform Commission')",
+    )
+    conn.execute(
+        "INSERT OR IGNORE INTO ledger_accounts (code, owner_type, account_type, name) VALUES ('GST_9_5_PAYABLE', 'TAX_AUTHORITY', 'LIABILITY', 'Section 9(5) GST Payable')",
+    )
+    conn.execute(
+        "INSERT OR IGNORE INTO ledger_accounts (code, owner_type, account_type, name) VALUES (?, 'PROVIDER', 'LIABILITY', 'Provider Earnings Payable')",
+        (f"PROVIDER_PAYABLE:{provider_id}",),
+    )
+    conn.execute(
+        "INSERT OR IGNORE INTO ledger_accounts (code, owner_type, account_type, name) VALUES (?, 'PROVIDER', 'ASSET', 'Provider Cash In Hand')",
+        (f"PROVIDER_CASH_IN_HAND:{provider_id}",),
+    )
+
+
 def row_to_ride(r: sqlite3.Row, conn: sqlite3.Connection) -> dict:
     driver = None
     if r["provider_id"]:
@@ -1888,6 +2711,9 @@ def _handle_request_inner(method: str, path: str, qs: dict, headers: dict, raw_b
                 else "local"
             )
             places_cnt = _places_db_count(store)
+            map_meta = _gpkg_map_meta(store)
+            gpkg_map_on = _gpkg_map_active()
+            gpkg_route_on = _gpkg_graph_active()
             return ok({
                 "appName": config.APP_NAME,
                 "appVersion": config.APP_VERSION,
@@ -1899,10 +2725,16 @@ def _handle_request_inner(method: str, path: str, qs: dict, headers: dict, raw_b
                 "featureFlags": flags,
                 "zone": zone,
                 "geo": {
-                    "provider": provider,
+                    "provider": "gpkg+" + provider if gpkg_map_on else provider,
                     "googlePlacesEnabled": google_on,
                     "osmSearchEnabled": osm_on,
                     "osrmRoutingEnabled": _osrm_route_active(),
+                    "gpkgMapEnabled": gpkg_map_on,
+                    "gpkgRoutingEnabled": gpkg_route_on,
+                    "gpkgBounds": map_meta.get("bbox"),
+                    "gpkgFeaturesCount": map_meta.get("features_count", 0),
+                    "gpkgRoadNodes": map_meta.get("graph_nodes", 0),
+                    "gpkgRoadEdges": map_meta.get("graph_edges", 0),
                     "offlinePlacesEnabled": places_cnt > 0,
                     "placesDbCount": places_cnt,
                     "landmarkCount": lm_count,
@@ -1923,6 +2755,50 @@ def _handle_request_inner(method: str, path: str, qs: dict, headers: dict, raw_b
             safe_user = {k: v for k, v in dict(user).items() if k != "password_hash"}
             token = sign_token(user["id"], user["role"], user["phone_e164"])
             return ok({"accessToken": token, "user": safe_user}, reload_info)
+
+        if method == "POST" and path == "/api/v1/merchant/signup":
+            username = str(body.get("username") or "").strip().lower()
+            password = str(body.get("password") or "")
+            outlet_name = str(body.get("outletName") or "").strip()
+            if not username or len(password) < 4 or not outlet_name:
+                return err("INVALID_SIGNUP", "username, password (4+ chars), and outletName are required", 400)
+            if conn.execute("SELECT 1 FROM users WHERE LOWER(username)=?", (username,)).fetchone():
+                return err("USERNAME_TAKEN", "Username is already registered", 409)
+            now = db.utc_now_iso()
+            new_uid = db.new_id()
+            owner_name = str(body.get("ownerName") or outlet_name).strip()[:100]
+            phone = str(body.get("phone") or username).strip()[:40]
+            conn.execute(
+                """INSERT INTO users (id, phone_e164, username, password_hash, full_name, role, is_adult_declared, created_at)
+                   VALUES (?, ?, ?, ?, ?, 'MERCHANT_OWNER', 1, ?)""",
+                (new_uid, phone, username, db.hash_password(password), owner_name, now),
+            )
+            oid = db.new_id()
+            conn.execute(
+                """INSERT INTO outlets
+                   (id, owner_user_id, name, cuisine, description, address_text, lat, lng, zone_code,
+                    fssai_number, fssai_status, is_open, open_time, close_time, default_prep_minutes, packaging_paise, status, created_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'IMPHAL_CORE', ?, 'PENDING', 1, ?, ?, ?, ?, 'DRAFT', ?, ?)""",
+                (
+                    oid, new_uid, outlet_name[:120],
+                    str(body.get("cuisine") or "").strip()[:80],
+                    str(body.get("description") or "").strip()[:400],
+                    str(body.get("addressText") or "").strip()[:200],
+                    float(body.get("lat", 24.8039)),
+                    float(body.get("lng", 93.9377)),
+                    str(body.get("fssaiNumber") or "").strip()[:40],
+                    str(body.get("openTime") or "09:00").strip()[:10],
+                    str(body.get("closeTime") or "21:30").strip()[:10],
+                    max(5, min(90, int(body.get("defaultPrepMinutes", 20)))),
+                    max(0, int(body.get("packagingPaise", config.FOOD_DEFAULT_PACKAGING_PAISE))),
+                    now, now,
+                ),
+            )
+            log_audit(conn, new_uid, "MERCHANT_OWNER", "MERCHANT_SELF_SIGNUP", "OUTLET", oid, {"name": outlet_name})
+            safe_user = {k: v for k, v in dict(conn.execute("SELECT * FROM users WHERE id=?", (new_uid,)).fetchone()).items() if k != "password_hash"}
+            token = sign_token(new_uid, "MERCHANT_OWNER", phone)
+            outlet_out = _row_to_outlet(conn.execute("SELECT * FROM outlets WHERE id=?", (oid,)).fetchone(), conn)
+            return ok({"accessToken": token, "user": safe_user, "outlet": outlet_out}, reload_info, 201)
 
         if method == "POST" and path == "/api/v1/auth/otp/request":
             phone = (body.get("phoneE164") or "").strip()
@@ -2228,18 +3104,60 @@ def _handle_request_inner(method: str, path: str, qs: dict, headers: dict, raw_b
             route = get_shortest_road_route(p_lat, p_lng, d_lat, d_lng, store, conn)
             return ok(route, reload_info)
 
+        if method == "GET" and path == "/api/v1/map/features":
+            try:
+                min_lat = float(qs.get("minLat", [None])[0])
+                min_lng = float(qs.get("minLng", [None])[0])
+                max_lat = float(qs.get("maxLat", [None])[0])
+                max_lng = float(qs.get("maxLng", [None])[0])
+                zoom = float(qs.get("zoom", ["13.5"])[0])
+            except (TypeError, ValueError):
+                return err(
+                    "INVALID_BOUNDS",
+                    "Valid numeric minLat, minLng, maxLat, maxLng query params are required",
+                    400,
+                )
+            if (
+                not (-90.0 <= min_lat <= max_lat <= 90.0)
+                or not (-180.0 <= min_lng <= max_lng <= 180.0)
+            ):
+                return err("INVALID_BOUNDS", "Bounding box out of range", 400)
+            # Clamp overly wide requests to stay snappy
+            if (max_lat - min_lat) > 3.0 or (max_lng - min_lng) > 3.5:
+                c_lat = (min_lat + max_lat) * 0.5
+                c_lng = (min_lng + max_lng) * 0.5
+                min_lat, max_lat = c_lat - 1.5, c_lat + 1.5
+                min_lng, max_lng = c_lng - 1.75, c_lng + 1.75
+            features = get_gpkg_map_features(min_lat, min_lng, max_lat, max_lng, zoom, store)
+            return ok(features, reload_info)
+
         # ---- Feature-Flagged Phase 6 Services (Food / Parcel) ----
         if method == "GET" and path == "/api/v1/food/outlets":
             flags = get_flags(conn)
             if not flags.get("food_enabled"):
                 return err("FEATURE_DISABLED", "Food ordering is disabled until FSSAI Central License gate passes.", 403)
-            return ok({"outlets": []}, reload_info)
+            rows = conn.execute(
+                "SELECT * FROM outlets WHERE status='LIVE' AND fssai_status='APPROVED' ORDER BY is_open DESC, name ASC"
+            ).fetchall()
+            return ok({"outlets": [_row_to_outlet(r, conn) for r in rows]}, reload_info)
 
-        if method == "POST" and path == "/api/v1/parcels/quotes":
+        m = re.fullmatch(r"/api/v1/food/outlets/([^/]+)/menu", path)
+        if method == "GET" and m:
             flags = get_flags(conn)
-            if not flags.get("parcel_enabled"):
-                return err("FEATURE_DISABLED", "Parcel delivery is disabled in Phase 1.", 403)
-            return ok({"quotes": []}, reload_info)
+            if not flags.get("food_enabled"):
+                return err("FEATURE_DISABLED", "Food ordering is disabled until FSSAI Central License gate passes.", 403)
+            oid = m.group(1)
+            outlet = conn.execute("SELECT * FROM outlets WHERE id=? AND status='LIVE' AND fssai_status='APPROVED'", (oid,)).fetchone()
+            if not outlet:
+                return err("OUTLET_NOT_FOUND", "Restaurant not found or not live", 404)
+            items = conn.execute(
+                "SELECT * FROM menu_items WHERE outlet_id=? ORDER BY category ASC, sort_order ASC, name ASC",
+                (oid,),
+            ).fetchall()
+            return ok({
+                "outlet": _row_to_outlet(outlet, conn),
+                "items": [_row_to_menu_item(i) for i in items],
+            }, reload_info)
 
         # ---- Payment Webhook (HMAC-SHA256 verified, replay-guarded) ----
         m = re.fullmatch(r"/api/v1/webhooks/payments/([^/]+)", path)
@@ -2429,11 +3347,33 @@ def _handle_request_inner(method: str, path: str, qs: dict, headers: dict, raw_b
             route_eta_min = route["etaMin"] if route["isRoadRoute"] else max(3, int(dist_m / 450))
             raw_mult = float(body.get("multiplier", 1.0))
             flags = get_flags(conn)
+            raw_avail_only = body.get("availableOnly", True)
+            if isinstance(raw_avail_only, str):
+                available_only = raw_avail_only.strip().lower() not in ("0", "false", "no")
+            else:
+                available_only = bool(raw_avail_only)
+
+            avail_rows = conn.execute(
+                """SELECT vehicle_category, COUNT(*) AS cnt
+                   FROM providers
+                   WHERE verification_status='APPROVED' AND is_online=1 AND current_status='IDLE'
+                   AND cash_owed_paise < ?
+                   GROUP BY vehicle_category""",
+                (config.MAX_CASH_OWED_PAISE,),
+            ).fetchall()
+            available_counts = {
+                r["vehicle_category"]: int(r["cnt"])
+                for r in avail_rows
+                if not (r["vehicle_category"] == "BIKE" and not flags.get("bike_taxi_enabled"))
+            }
 
             quotes = []
             expires = (datetime.now(timezone.utc) + timedelta(seconds=config.QUOTE_TTL_SECONDS)).strftime("%Y-%m-%dT%H:%M:%SZ")
             for vcat, rinfo in config.VEHICLE_RATES.items():
                 if vcat == "BIKE" and not flags.get("bike_taxi_enabled"):
+                    continue
+                avail_count = available_counts.get(vcat, 0)
+                if available_only and avail_count <= 0:
                     continue
                 total, breakdown, applied_mult = calculate_fare(vcat, dist_m, raw_mult)
                 qid = db.new_id()
@@ -2451,6 +3391,7 @@ def _handle_request_inner(method: str, path: str, qs: dict, headers: dict, raw_b
                     "distanceM": dist_m,
                     "etaMin": route_eta_min,
                     "totalPaise": total,
+                    "availableCount": avail_count,
                     "breakdown": breakdown,
                     "expiresAt": expires,
                 })
@@ -2461,6 +3402,8 @@ def _handle_request_inner(method: str, path: str, qs: dict, headers: dict, raw_b
                 "straightDistanceM": route["straightDistanceM"],
                 "distanceSource": route["provider"],
                 "isRoadRoute": route["isRoadRoute"],
+                "availableOnly": available_only,
+                "availableCounts": available_counts,
                 "quotes": quotes,
             }, reload_info)
 
@@ -2513,11 +3456,11 @@ def _handle_request_inner(method: str, path: str, qs: dict, headers: dict, raw_b
                 )
                 log_status(conn, "RIDE", ride_id, None, "OFFERING", uid)
 
-                # Fan out offers to eligible online idle drivers of matching vehicle class (below cash cap)
+                # Fan out offers to eligible approved online idle drivers of matching vehicle class (below cash cap)
                 candidates = conn.execute(
                     """SELECT * FROM providers
-                       WHERE is_online=1 AND current_status='IDLE' AND vehicle_category=?
-                       AND cash_owed_paise < ?""",
+                       WHERE verification_status='APPROVED' AND is_online=1 AND current_status='IDLE'
+                       AND provider_type='DRIVER' AND vehicle_category=? AND cash_owed_paise < ?""",
                     (q["vehicle_category"], config.MAX_CASH_OWED_PAISE),
                 ).fetchall()
                 if not candidates:
@@ -2861,6 +3804,9 @@ def _handle_request_inner(method: str, path: str, qs: dict, headers: dict, raw_b
                 if not _is_ops_role() and (not caller_prov or offer["provider_id"] != caller_prov["id"]):
                     conn.execute("ROLLBACK")
                     return err("FORBIDDEN", "Only the offered provider may accept this offer", 403)
+                if not _is_ops_role() and caller_prov and (caller_prov["provider_type"] or "DRIVER") == "COURIER":
+                    conn.execute("ROLLBACK")
+                    return err("ROLE_MISMATCH", "Courier accounts cannot accept passenger ride offers", 403)
                 if offer["status"] != "SENT":
                     conn.execute("ROLLBACK")
                     return err("OFFER_SUPERSEDED", f"Offer already {offer['status']}", 409)
@@ -2949,20 +3895,23 @@ def _handle_request_inner(method: str, path: str, qs: dict, headers: dict, raw_b
             vcat = str(body.get("vehicleCategory") or "").upper().strip()
             plate = str(body.get("plateNumber") or "").upper().strip()
             model = str(body.get("vehicleModel") or "").strip()
+            ptype = str(body.get("providerType") or "DRIVER").upper().strip()
+            if ptype not in ("DRIVER", "COURIER"):
+                ptype = "DRIVER"
             if not full_name or vcat not in config.VEHICLE_RATES or not plate or not model:
                 return err("INVALID_REGISTRATION", "fullName, valid vehicleCategory, plateNumber, and vehicleModel are required", 400)
             u = conn.execute("SELECT phone_e164 FROM users WHERE id=?", (uid,)).fetchone()
             phone = u["phone_e164"] if u else ""
             pid = db.new_id()
-            pcode = f"IMP-DRV-{secrets.randbelow(9000)+1000}"
+            pcode = f"IMP-{'CUR' if ptype == 'COURIER' else 'DRV'}-{secrets.randbelow(9000)+1000}"
             lat = float(body["lat"]) if body.get("lat") is not None else 0.0
             lng = float(body["lng"]) if body.get("lng") is not None else 0.0
             try:
                 conn.execute(
                     """INSERT INTO providers
-                       (id, user_id, provider_code, full_name, phone_e164, vehicle_category, plate_number, vehicle_model, verification_status, is_online, current_status, lat, lng, zone_code)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', 0, 'IDLE', ?, ?, 'IMPHAL_CORE')""",
-                    (pid, uid, pcode, full_name, phone, vcat, plate, model, lat, lng),
+                       (id, user_id, provider_code, full_name, phone_e164, vehicle_category, plate_number, vehicle_model, verification_status, is_online, current_status, lat, lng, zone_code, provider_type)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', 0, 'IDLE', ?, ?, 'IMPHAL_CORE', ?)""",
+                    (pid, uid, pcode, full_name, phone, vcat, plate, model, lat, lng, ptype),
                 )
             except sqlite3.IntegrityError:
                 return err("DUPLICATE_PLATE", "A provider with this plate number already exists", 409)
@@ -3151,7 +4100,7 @@ def _handle_request_inner(method: str, path: str, qs: dict, headers: dict, raw_b
                 )
                 if not assigned_pid and body.get("autoDispatch", True):
                     cands = conn.execute(
-                        "SELECT id FROM providers WHERE is_online=1 AND current_status='IDLE' AND vehicle_category=? AND cash_owed_paise < ?",
+                        "SELECT id FROM providers WHERE is_online=1 AND current_status='IDLE' AND provider_type='DRIVER' AND vehicle_category=? AND cash_owed_paise < ?",
                         (vcat, config.MAX_CASH_OWED_PAISE),
                     ).fetchall()
                     for cand in cands:
@@ -3237,7 +4186,7 @@ def _handle_request_inner(method: str, path: str, qs: dict, headers: dict, raw_b
             idle_drivers = [
                 dict(p)
                 for p in conn.execute(
-                    "SELECT id, provider_code, full_name, vehicle_category, plate_number, is_online, current_status, cash_owed_paise, lat, lng, last_location_at FROM providers WHERE is_online=1 AND current_status='IDLE' ORDER BY provider_code"
+                    "SELECT id, provider_code, full_name, vehicle_category, plate_number, is_online, current_status, cash_owed_paise, lat, lng, last_location_at, provider_type FROM providers WHERE is_online=1 AND current_status='IDLE' AND provider_type='DRIVER' ORDER BY provider_code"
                 ).fetchall()
             ]
             return ok({"unassigned": unassigned, "activeTrips": active_trips, "idleDrivers": idle_drivers}, reload_info)
@@ -3328,7 +4277,7 @@ def _handle_request_inner(method: str, path: str, qs: dict, headers: dict, raw_b
         if method == "GET" and path == "/api/v1/admin/providers/queue":
             if role not in ("SUPER_ADMIN", "OPS_AGENT", "ONBOARDING_AGENT"):
                 return err("FORBIDDEN", "Insufficient role for provider queue", 403)
-            provs = [dict(p) for p in conn.execute("SELECT id, provider_code, full_name, vehicle_category, plate_number, verification_status, is_online, current_status, cash_owed_paise, rating_avg FROM providers ORDER BY provider_code").fetchall()]
+            provs = [dict(p) for p in conn.execute("SELECT id, provider_code, full_name, vehicle_category, plate_number, verification_status, is_online, current_status, cash_owed_paise, rating_avg, provider_type FROM providers ORDER BY provider_code").fetchall()]
             docs = [dict(d) for d in conn.execute("SELECT * FROM provider_documents ORDER BY created_at DESC LIMIT 100").fetchall()]
             return ok({"providers": provs, "documents": docs}, reload_info)
 
@@ -3455,6 +4404,1010 @@ def _handle_request_inner(method: str, path: str, qs: dict, headers: dict, raw_b
                 "pendingDataRequests": open_dpdp,
                 "pendingKycDocs": pending_docs,
             }, reload_info)
+
+        # ===================================================================
+        # Food Delivery: Customer Quote / Order / Tracking
+        # ===================================================================
+        def _resolve_food_cart(outlet_id: str, raw_items: list) -> tuple[sqlite3.Row | None, list[dict], str | None]:
+            outlet = conn.execute("SELECT * FROM outlets WHERE id=? AND status='LIVE' AND fssai_status='APPROVED'", (outlet_id,)).fetchone()
+            if not outlet:
+                return None, [], "Restaurant not found or not yet verified"
+            if not outlet["is_open"]:
+                return outlet, [], "Restaurant is currently closed"
+            if not isinstance(raw_items, list) or not raw_items:
+                return outlet, [], "Cart is empty"
+            resolved = []
+            for entry in raw_items:
+                mid = str(entry.get("menuItemId") or entry.get("id") or "").strip()
+                qty = int(entry.get("qty") or 0)
+                if not mid or qty <= 0 or qty > 30:
+                    return outlet, [], "Invalid item or quantity (1–30)"
+                mi = conn.execute("SELECT * FROM menu_items WHERE id=? AND outlet_id=?", (mid, outlet_id)).fetchone()
+                if not mi:
+                    return outlet, [], f"Menu item not found: {mid}"
+                if not mi["in_stock"]:
+                    return outlet, [], f"'{mi['name']}' is currently sold out"
+                resolved.append({
+                    "menuItemId": mi["id"],
+                    "name": mi["name"],
+                    "qty": qty,
+                    "unitPricePaise": int(mi["price_paise"]),
+                    "prepMinutes": int(mi["prep_minutes"] or outlet["default_prep_minutes"] or 15),
+                    "lineTotalPaise": int(mi["price_paise"]) * qty,
+                })
+            return outlet, resolved, None
+
+        if method == "POST" and path == "/api/v1/food/quotes":
+            flags = get_flags(conn)
+            if not flags.get("food_enabled"):
+                return err("FEATURE_DISABLED", "Food ordering is disabled", 403)
+            oid = str(body.get("outletId") or "").strip()
+            outlet, cart, cerr = _resolve_food_cart(oid, body.get("items") or [])
+            if cerr or not outlet:
+                return err("INVALID_CART", cerr or "Invalid cart", 400)
+            d_lat = float(body.get("deliveryLat", 24.8074))
+            d_lng = float(body.get("deliveryLng", 93.9410))
+            route = get_shortest_road_route(float(outlet["lat"]), float(outlet["lng"]), d_lat, d_lng, store, conn)
+            active_prep = conn.execute(
+                "SELECT COUNT(*) FROM food_orders WHERE outlet_id=? AND status IN ('ACCEPTED_PREPARING','OFFERING_DRIVER','DRIVER_ASSIGNED')",
+                (oid,),
+            ).fetchone()[0]
+            q = _calculate_food_quote(cart, outlet, max(500, route["distanceM"]), int(active_prep))
+            q["distanceM"] = max(500, route["distanceM"])
+            q["outletId"] = oid
+            q["items"] = cart
+            return ok(q, reload_info)
+
+        if method == "POST" and path == "/api/v1/food/orders":
+            flags = get_flags(conn)
+            if not flags.get("food_enabled"):
+                return err("FEATURE_DISABLED", "Food ordering is disabled", 403)
+            ikey, req_hash, cached = check_idempotency(conn, headers, uid, path, raw_body)
+            if cached:
+                return cached
+            oid = str(body.get("outletId") or "").strip()
+            outlet, cart, cerr = _resolve_food_cart(oid, body.get("items") or [])
+            if cerr or not outlet:
+                return err("INVALID_CART", cerr or "Invalid cart", 400)
+            d_label = str(body.get("deliveryLabel") or "Delivery Pin").strip()[:160]
+            d_lat = float(body.get("deliveryLat", 24.8074))
+            d_lng = float(body.get("deliveryLng", 93.9410))
+            d_note = str(body.get("deliveryNote") or "").strip()[:300]
+            payment_mode = str(body.get("paymentMode") or "CASH").upper()
+            if payment_mode == "UPI_ONLINE" and not flags.get("upi_online_enabled"):
+                return err("UPI_DISABLED", "Online UPI gateway is not enabled yet; use CASH.", 400)
+            route = get_shortest_road_route(float(outlet["lat"]), float(outlet["lng"]), d_lat, d_lng, store, conn)
+            active_prep = conn.execute(
+                "SELECT COUNT(*) FROM food_orders WHERE outlet_id=? AND status IN ('ACCEPTED_PREPARING','OFFERING_DRIVER','DRIVER_ASSIGNED')",
+                (oid,),
+            ).fetchone()[0]
+            q = _calculate_food_quote(cart, outlet, max(500, route["distanceM"]), int(active_prep))
+            now = db.utc_now_iso()
+            fid = db.new_id()
+            ocode = f"MF-{datetime.now(timezone.utc).strftime('%y%m%d')}-{secrets.randbelow(9000)+1000}"
+            otp = f"{secrets.randbelow(9000)+1000}"
+            conn.execute(
+                """INSERT INTO food_orders
+                   (id, order_code, customer_id, outlet_id, zone_code, status, delivery_label, delivery_lat, delivery_lng,
+                    delivery_note, payment_mode, payment_status, subtotal_paise, packaging_paise, delivery_fee_paise,
+                    gst_paise, commission_paise, merchant_net_paise, driver_earnings_paise, total_paise,
+                    estimated_prep_min, pickup_otp, created_at, updated_at)
+                   VALUES (?, ?, ?, ?, 'IMPHAL_CORE', 'PLACED', ?, ?, ?, ?, ?, 'PENDING', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    fid, ocode, uid, oid, d_label, d_lat, d_lng, d_note, payment_mode,
+                    q["subtotalPaise"], q["packagingPaise"], q["deliveryFeePaise"], q["gstPaise"],
+                    q["commissionPaise"], q["merchantNetPaise"], q["driverEarningsPaise"], q["totalPaise"],
+                    q["estimatedPrepMin"], otp, now, now,
+                ),
+            )
+            for it in cart:
+                conn.execute(
+                    """INSERT INTO food_order_items
+                       (id, food_order_id, menu_item_id, item_name_snapshot, qty, unit_price_paise, prep_minutes_snapshot, line_total_paise)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (db.new_id(), fid, it["menuItemId"], it["name"], it["qty"], it["unitPricePaise"], it["prepMinutes"], it["lineTotalPaise"]),
+                )
+            log_status(conn, "FOOD_ORDER", fid, None, "PLACED", uid)
+            log_audit(conn, uid, role, "FOOD_ORDER_PLACED", "FOOD_ORDER", fid, {"outletId": oid, "totalPaise": q["totalPaise"]})
+            order_data = _row_to_food_order(conn.execute("SELECT * FROM food_orders WHERE id=?", (fid,)).fetchone(), conn)
+            st_c, resp = ok(order_data, reload_info, 201)
+            save_idempotency(conn, ikey, uid, path, req_hash, st_c, resp)
+            return st_c, resp
+
+        if method == "GET" and path == "/api/v1/food/orders":
+            now = db.utc_now_iso()
+            _sweep_and_dispatch_food_orders(conn, now)
+            rows = conn.execute(
+                "SELECT * FROM food_orders WHERE customer_id=? ORDER BY created_at DESC LIMIT 30",
+                (uid,),
+            ).fetchall()
+            return ok({"orders": [_row_to_food_order(r, conn) for r in rows]}, reload_info)
+
+        m = re.fullmatch(r"/api/v1/food/orders/([^/]+)", path)
+        if method == "GET" and m:
+            now = db.utc_now_iso()
+            _sweep_and_dispatch_food_orders(conn, now)
+            r = conn.execute("SELECT * FROM food_orders WHERE id=?", (m.group(1),)).fetchone()
+            if not r:
+                return err("NOT_FOUND", "Food order not found", 404)
+            if r["customer_id"] != uid and not _is_ops_role() and role not in ("MERCHANT_OWNER", "MERCHANT_STAFF"):
+                return err("FORBIDDEN", "Not allowed to view this order", 403)
+            return ok(_row_to_food_order(r, conn), reload_info)
+
+        m = re.fullmatch(r"/api/v1/food/orders/([^/]+)/cancel", path)
+        if method == "POST" and m:
+            fid = m.group(1)
+            r = conn.execute("SELECT * FROM food_orders WHERE id=?", (fid,)).fetchone()
+            if not r:
+                return err("NOT_FOUND", "Food order not found", 404)
+            if r["customer_id"] != uid and not _is_ops_role():
+                return err("FORBIDDEN", "Only the customer or ops can cancel", 403)
+            if r["status"] in ("PICKED_UP", "DELIVERED", "REJECTED", "CANCELLED"):
+                return err("INVALID_STATE", f"Cannot cancel order in state {r['status']}", 409)
+            now = db.utc_now_iso()
+            conn.execute("UPDATE food_orders SET status='CANCELLED', updated_at=? WHERE id=?", (now, fid))
+            conn.execute("UPDATE food_delivery_offers SET status='CANCELLED', responded_at=? WHERE food_order_id=? AND status='SENT'", (now, fid))
+            log_status(conn, "FOOD_ORDER", fid, r["status"], "CANCELLED", uid)
+            return ok(_row_to_food_order(conn.execute("SELECT * FROM food_orders WHERE id=?", (fid,)).fetchone(), conn), reload_info)
+
+        # ===================================================================
+        # Merchant / Restaurant Console APIs (Menu + Prep Time + Order Board)
+        # ===================================================================
+        def _is_merchant_or_admin() -> bool:
+            return role in ("MERCHANT_OWNER", "MERCHANT_STAFF", "SUPER_ADMIN", "OPS_AGENT", "ONBOARDING_AGENT")
+
+        def _can_manage_outlet(outlet_row: sqlite3.Row) -> bool:
+            return _is_ops_role() or role == "ONBOARDING_AGENT" or outlet_row["owner_user_id"] == uid
+
+        if method == "POST" and path == "/api/v1/merchant/outlets":
+            if not _is_merchant_or_admin():
+                return err("FORBIDDEN", "Merchant or admin role required", 403)
+            name = str(body.get("name") or "").strip()
+            if not name:
+                return err("INVALID_OUTLET", "Restaurant name is required", 400)
+            oid = db.new_id()
+            now = db.utc_now_iso()
+            fssai = str(body.get("fssaiNumber") or "").strip()
+            owner_id = str(body.get("ownerUserId") or uid).strip()
+            conn.execute(
+                """INSERT INTO outlets
+                   (id, owner_user_id, name, cuisine, description, address_text, lat, lng, zone_code,
+                    fssai_number, fssai_expires_at, fssai_status, is_open, default_prep_minutes, packaging_paise, status, created_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'IMPHAL_CORE', ?, ?, 'PENDING', 1, ?, ?, 'DRAFT', ?, ?)""",
+                (
+                    oid, owner_id, name[:120],
+                    str(body.get("cuisine") or "").strip()[:80],
+                    str(body.get("description") or "").strip()[:400],
+                    str(body.get("addressText") or "").strip()[:200],
+                    float(body.get("lat", 24.8074)),
+                    float(body.get("lng", 93.9410)),
+                    fssai[:40],
+                    body.get("fssaiExpiresAt") or None,
+                    max(5, min(90, int(body.get("defaultPrepMinutes", 20)))),
+                    max(0, int(body.get("packagingPaise", config.FOOD_DEFAULT_PACKAGING_PAISE))),
+                    now, now,
+                ),
+            )
+            log_audit(conn, uid, role, "OUTLET_CREATE", "OUTLET", oid, {"name": name, "fssai": fssai})
+            return ok(_row_to_outlet(conn.execute("SELECT * FROM outlets WHERE id=?", (oid,)).fetchone(), conn), reload_info, 201)
+
+        if method == "GET" and path == "/api/v1/merchant/outlets":
+            if not _is_merchant_or_admin():
+                return err("FORBIDDEN", "Merchant or admin role required", 403)
+            if _is_ops_role() or role == "ONBOARDING_AGENT":
+                rows = conn.execute("SELECT * FROM outlets ORDER BY created_at DESC").fetchall()
+            else:
+                rows = conn.execute("SELECT * FROM outlets WHERE owner_user_id=? ORDER BY created_at DESC", (uid,)).fetchall()
+            return ok({"outlets": [_row_to_outlet(r, conn) for r in rows]}, reload_info)
+
+        m = re.fullmatch(r"/api/v1/merchant/outlets/([^/]+)/status", path)
+        if method == "PATCH" and m:
+            outlet = conn.execute("SELECT * FROM outlets WHERE id=?", (m.group(1),)).fetchone()
+            if not outlet:
+                return err("OUTLET_NOT_FOUND", "Outlet not found", 404)
+            if not _can_manage_outlet(outlet):
+                return err("FORBIDDEN", "Not allowed to edit this outlet", 403)
+            is_open = 1 if body.get("isOpen", bool(outlet["is_open"])) else 0
+            open_time = str(body.get("openTime", outlet["open_time"] if "open_time" in outlet.keys() else "09:00") or "09:00").strip()[:10]
+            close_time = str(body.get("closeTime", outlet["close_time"] if "close_time" in outlet.keys() else "21:30") or "21:30").strip()[:10]
+            def_prep = max(5, min(90, int(body.get("defaultPrepMinutes", outlet["default_prep_minutes"]))))
+            pkg = max(0, int(body.get("packagingPaise", outlet["packaging_paise"])))
+            now = db.utc_now_iso()
+            conn.execute(
+                "UPDATE outlets SET is_open=?, open_time=?, close_time=?, default_prep_minutes=?, packaging_paise=?, updated_at=? WHERE id=?",
+                (is_open, open_time, close_time, def_prep, pkg, now, outlet["id"]),
+            )
+            return ok(_row_to_outlet(conn.execute("SELECT * FROM outlets WHERE id=?", (outlet["id"],)).fetchone(), conn), reload_info)
+
+        m = re.fullmatch(r"/api/v1/merchant/outlets/([^/]+)/menu", path)
+        if method == "GET" and m:
+            outlet = conn.execute("SELECT * FROM outlets WHERE id=?", (m.group(1),)).fetchone()
+            if not outlet:
+                return err("OUTLET_NOT_FOUND", "Outlet not found", 404)
+            if not _can_manage_outlet(outlet):
+                return err("FORBIDDEN", "Not allowed to view this outlet menu", 403)
+            items = conn.execute("SELECT * FROM menu_items WHERE outlet_id=? ORDER BY category ASC, sort_order ASC, name ASC", (outlet["id"],)).fetchall()
+            return ok({"outlet": _row_to_outlet(outlet, conn), "items": [_row_to_menu_item(i) for i in items]}, reload_info)
+
+        m = re.fullmatch(r"/api/v1/merchant/outlets/([^/]+)/items", path)
+        if method == "POST" and m:
+            outlet = conn.execute("SELECT * FROM outlets WHERE id=?", (m.group(1),)).fetchone()
+            if not outlet:
+                return err("OUTLET_NOT_FOUND", "Outlet not found", 404)
+            if not _can_manage_outlet(outlet):
+                return err("FORBIDDEN", "Not allowed to edit this menu", 403)
+            name = str(body.get("name") or "").strip()
+            price_paise = body.get("pricePaise")
+            if price_paise is None and body.get("priceRs") is not None:
+                price_paise = int(round(float(body.get("priceRs")) * 100))
+            if not name or price_paise is None or int(price_paise) <= 0:
+                return err("INVALID_ITEM", "name and positive pricePaise/priceRs are required", 400)
+            prep_min = max(5, min(120, int(body.get("prepMinutes", outlet["default_prep_minutes"] or 15))))
+            mid = db.new_id()
+            now = db.utc_now_iso()
+            conn.execute(
+                """INSERT INTO menu_items
+                   (id, outlet_id, category, name, description, price_paise, is_veg, in_stock, prep_minutes, sort_order, created_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    mid, outlet["id"],
+                    str(body.get("category") or "Main Course").strip()[:60],
+                    name[:120],
+                    str(body.get("description") or "").strip()[:300],
+                    int(price_paise),
+                    1 if body.get("isVeg", False) else 0,
+                    1 if body.get("inStock", True) else 0,
+                    prep_min,
+                    int(body.get("sortOrder", 0)),
+                    now, now,
+                ),
+            )
+            return ok(_row_to_menu_item(conn.execute("SELECT * FROM menu_items WHERE id=?", (mid,)).fetchone()), reload_info, 201)
+
+        m = re.fullmatch(r"/api/v1/merchant/outlets/([^/]+)/items/bulk", path)
+        if method == "POST" and m:
+            outlet = conn.execute("SELECT * FROM outlets WHERE id=?", (m.group(1),)).fetchone()
+            if not outlet:
+                return err("OUTLET_NOT_FOUND", "Outlet not found", 404)
+            if not _can_manage_outlet(outlet):
+                return err("FORBIDDEN", "Not allowed to upload menu", 403)
+            raw_csv = body.get("csv")
+            items_in = body.get("items") or []
+            parsed_rows: list[dict] = []
+            errors_out: list[str] = []
+            if raw_csv and isinstance(raw_csv, str):
+                reader = csv.DictReader(io.StringIO(raw_csv.strip()))
+                for idx, row in enumerate(reader, start=2):
+                    norm = {(k or "").strip().lower(): (v or "").strip() for k, v in row.items()}
+                    nm = norm.get("name", "")
+                    pr_str = norm.get("price_rs") or norm.get("price") or norm.get("price_inr") or ""
+                    pp_str = norm.get("price_paise") or ""
+                    if not nm or (not pr_str and not pp_str):
+                        errors_out.append(f"Row {idx}: missing name or price")
+                        continue
+                    try:
+                        price_p = int(pp_str) if pp_str else int(round(float(pr_str) * 100))
+                        prep_m = int(norm.get("prep_minutes") or norm.get("prep_min") or outlet["default_prep_minutes"] or 15)
+                    except ValueError:
+                        errors_out.append(f"Row {idx}: invalid numeric price/prep_minutes")
+                        continue
+                    is_v_str = (norm.get("is_veg") or norm.get("veg") or "false").lower()
+                    parsed_rows.append({
+                        "name": nm,
+                        "category": norm.get("category") or "Main Course",
+                        "description": norm.get("description") or "",
+                        "pricePaise": price_p,
+                        "prepMinutes": max(5, min(120, prep_m)),
+                        "isVeg": is_v_str in ("1", "true", "yes", "veg"),
+                    })
+            elif isinstance(items_in, list):
+                for idx, row in enumerate(items_in, start=1):
+                    nm = str(row.get("name") or "").strip()
+                    pp = row.get("pricePaise")
+                    if pp is None and row.get("priceRs") is not None:
+                        pp = int(round(float(row["priceRs"]) * 100))
+                    if not nm or pp is None or int(pp) <= 0:
+                        errors_out.append(f"Item {idx}: invalid name or price")
+                        continue
+                    parsed_rows.append({
+                        "name": nm,
+                        "category": str(row.get("category") or "Main Course").strip(),
+                        "description": str(row.get("description") or "").strip(),
+                        "pricePaise": int(pp),
+                        "prepMinutes": max(5, min(120, int(row.get("prepMinutes", outlet["default_prep_minutes"] or 15)))),
+                        "isVeg": bool(row.get("isVeg", False)),
+                    })
+            now = db.utc_now_iso()
+            created_items = []
+            for idx, item in enumerate(parsed_rows):
+                mid = db.new_id()
+                conn.execute(
+                    """INSERT INTO menu_items
+                       (id, outlet_id, category, name, description, price_paise, is_veg, in_stock, prep_minutes, sort_order, created_at, updated_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)""",
+                    (mid, outlet["id"], item["category"][:60], item["name"][:120], item["description"][:300],
+                     item["pricePaise"], 1 if item["isVeg"] else 0, item["prepMinutes"], idx, now, now),
+                )
+                created_items.append(mid)
+            return ok({"imported": len(created_items), "errors": errors_out, "itemIds": created_items}, reload_info, 201)
+
+        m = re.fullmatch(r"/api/v1/merchant/outlets/([^/]+)/items/([^/]+)/stock", path)
+        if method == "POST" and m:
+            oid, mid = m.group(1), m.group(2)
+            outlet = conn.execute("SELECT * FROM outlets WHERE id=?", (oid,)).fetchone()
+            if not outlet or not _can_manage_outlet(outlet):
+                return err("FORBIDDEN", "Not allowed to edit this item", 403)
+            mi = conn.execute("SELECT * FROM menu_items WHERE id=? AND outlet_id=?", (mid, oid)).fetchone()
+            if not mi:
+                return err("NOT_FOUND", "Menu item not found", 404)
+            in_stock = 1 if body.get("inStock", bool(mi["in_stock"])) else 0
+            prep_min = max(5, min(120, int(body.get("prepMinutes", mi["prep_minutes"]))))
+            price_p = int(body.get("pricePaise", mi["price_paise"]))
+            conn.execute(
+                "UPDATE menu_items SET in_stock=?, prep_minutes=?, price_paise=?, updated_at=? WHERE id=?",
+                (in_stock, prep_min, price_p, db.utc_now_iso(), mid),
+            )
+            return ok(_row_to_menu_item(conn.execute("SELECT * FROM menu_items WHERE id=?", (mid,)).fetchone()), reload_info)
+
+        m = re.fullmatch(r"/api/v1/merchant/outlets/([^/]+)/items/([^/]+)", path)
+        if method == "DELETE" and m:
+            oid, mid = m.group(1), m.group(2)
+            outlet = conn.execute("SELECT * FROM outlets WHERE id=?", (oid,)).fetchone()
+            if not outlet or not _can_manage_outlet(outlet):
+                return err("FORBIDDEN", "Not allowed to delete this item", 403)
+            conn.execute("DELETE FROM menu_items WHERE id=? AND outlet_id=?", (mid, oid))
+            return ok({"deleted": True, "itemId": mid}, reload_info)
+
+        if method == "GET" and path == "/api/v1/merchant/orders":
+            if not _is_merchant_or_admin():
+                return err("FORBIDDEN", "Merchant or admin role required", 403)
+            now = db.utc_now_iso()
+            _sweep_and_dispatch_food_orders(conn, now)
+            oid_filter = (qs.get("outletId", [None])[0] or "").strip()
+            if _is_ops_role() or role == "ONBOARDING_AGENT":
+                if oid_filter:
+                    rows = conn.execute("SELECT * FROM food_orders WHERE outlet_id=? ORDER BY created_at DESC LIMIT 50", (oid_filter,)).fetchall()
+                else:
+                    rows = conn.execute("SELECT * FROM food_orders ORDER BY created_at DESC LIMIT 50").fetchall()
+            else:
+                my_outlets = [r["id"] for r in conn.execute("SELECT id FROM outlets WHERE owner_user_id=?", (uid,)).fetchall()]
+                if not my_outlets:
+                    return ok({"orders": []}, reload_info)
+                placeholders = ",".join("?" for _ in my_outlets)
+                rows = conn.execute(f"SELECT * FROM food_orders WHERE outlet_id IN ({placeholders}) ORDER BY created_at DESC LIMIT 50", tuple(my_outlets)).fetchall()
+            return ok({"orders": [_row_to_food_order(r, conn) for r in rows]}, reload_info)
+
+        m = re.fullmatch(r"/api/v1/merchant/orders/([^/]+)/accept", path)
+        if method == "POST" and m:
+            fid = m.group(1)
+            r = conn.execute("SELECT * FROM food_orders WHERE id=?", (fid,)).fetchone()
+            if not r:
+                return err("NOT_FOUND", "Food order not found", 404)
+            outlet = conn.execute("SELECT * FROM outlets WHERE id=?", (r["outlet_id"],)).fetchone()
+            if not outlet or not _can_manage_outlet(outlet):
+                return err("FORBIDDEN", "Not allowed to accept this order", 403)
+            if r["status"] != "PLACED":
+                return err("INVALID_STATE", f"Order is already {r['status']}", 409)
+            prep_min = max(5, min(120, int(body.get("prepMinutes", r["estimated_prep_min"] or 20))))
+            travel_min = _estimate_driver_to_outlet_min(conn, float(outlet["lat"]), float(outlet["lng"]))
+            buffer_min = int(getattr(config, "FOOD_DISPATCH_BUFFER_MIN", 2))
+            dispatch_delay = max(0, prep_min - travel_min - buffer_min)
+            now = db.utc_now_iso()
+            promised_at = _iso_after_minutes(prep_min)
+            dispatch_at = _iso_after_minutes(dispatch_delay)
+            conn.execute(
+                """UPDATE food_orders
+                   SET status='ACCEPTED_PREPARING', confirmed_prep_min=?, promised_prep_at=?,
+                       dispatch_after_at=?, accepted_at=?, updated_at=?
+                   WHERE id=?""",
+                (prep_min, promised_at, dispatch_at, now, now, fid),
+            )
+            log_status(conn, "FOOD_ORDER", fid, "PLACED", "ACCEPTED_PREPARING", uid)
+            log_audit(conn, uid, role, "FOOD_ORDER_ACCEPT", "FOOD_ORDER", fid, {"prepMin": prep_min, "dispatchDelayMin": dispatch_delay})
+            _sweep_and_dispatch_food_orders(conn, now)
+            return ok(_row_to_food_order(conn.execute("SELECT * FROM food_orders WHERE id=?", (fid,)).fetchone(), conn), reload_info)
+
+        m = re.fullmatch(r"/api/v1/merchant/orders/([^/]+)/reject", path)
+        if method == "POST" and m:
+            fid = m.group(1)
+            r = conn.execute("SELECT * FROM food_orders WHERE id=?", (fid,)).fetchone()
+            if not r:
+                return err("NOT_FOUND", "Food order not found", 404)
+            outlet = conn.execute("SELECT * FROM outlets WHERE id=?", (r["outlet_id"],)).fetchone()
+            if not outlet or not _can_manage_outlet(outlet):
+                return err("FORBIDDEN", "Not allowed to reject this order", 403)
+            if r["status"] != "PLACED":
+                return err("INVALID_STATE", f"Cannot reject order in state {r['status']}", 409)
+            now = db.utc_now_iso()
+            reason = str(body.get("reason") or body.get("reasonCode") or "OUT_OF_STOCK").strip()[:160]
+            conn.execute(
+                "UPDATE food_orders SET status='REJECTED', reject_reason=?, updated_at=? WHERE id=?",
+                (reason, now, fid),
+            )
+            log_status(conn, "FOOD_ORDER", fid, "PLACED", "REJECTED", uid)
+            return ok(_row_to_food_order(conn.execute("SELECT * FROM food_orders WHERE id=?", (fid,)).fetchone(), conn), reload_info)
+
+        m = re.fullmatch(r"/api/v1/merchant/orders/([^/]+)/ready", path)
+        if method == "POST" and m:
+            fid = m.group(1)
+            r = conn.execute("SELECT * FROM food_orders WHERE id=?", (fid,)).fetchone()
+            if not r:
+                return err("NOT_FOUND", "Food order not found", 404)
+            outlet = conn.execute("SELECT * FROM outlets WHERE id=?", (r["outlet_id"],)).fetchone()
+            if not outlet or not _can_manage_outlet(outlet):
+                return err("FORBIDDEN", "Not allowed to update this order", 403)
+            if r["status"] not in ("ACCEPTED_PREPARING", "OFFERING_DRIVER", "DRIVER_ASSIGNED"):
+                return err("INVALID_STATE", f"Order cannot be marked ready from {r['status']}", 409)
+            now = db.utc_now_iso()
+            next_status = "READY_FOR_PICKUP" if r["provider_id"] else r["status"]
+            conn.execute(
+                "UPDATE food_orders SET status=?, ready_at=?, dispatch_after_at=?, updated_at=? WHERE id=?",
+                (next_status, now, now, now, fid),
+            )
+            log_status(conn, "FOOD_ORDER", fid, r["status"], next_status, uid)
+            if not r["provider_id"]:
+                _sweep_and_dispatch_food_orders(conn, now)
+            return ok(_row_to_food_order(conn.execute("SELECT * FROM food_orders WHERE id=?", (fid,)).fetchone(), conn), reload_info)
+
+        # ---- Admin FSSAI Verification Gate ----
+        m = re.fullmatch(r"/api/v1/admin/outlets/([^/]+)/verify-fssai", path)
+        if method == "POST" and m:
+            if role not in ("SUPER_ADMIN", "OPS_AGENT", "ONBOARDING_AGENT"):
+                return err("FORBIDDEN", "Admin/onboarding role required", 403)
+            outlet = conn.execute("SELECT * FROM outlets WHERE id=?", (m.group(1),)).fetchone()
+            if not outlet:
+                return err("OUTLET_NOT_FOUND", "Outlet not found", 404)
+            approved = bool(body.get("approved", True))
+            now = db.utc_now_iso()
+            fssai_status = "APPROVED" if approved else "REJECTED"
+            outlet_status = "LIVE" if approved else "SUSPENDED"
+            conn.execute(
+                "UPDATE outlets SET fssai_status=?, status=?, updated_at=? WHERE id=?",
+                (fssai_status, outlet_status, now, outlet["id"]),
+            )
+            log_audit(conn, uid, role, f"OUTLET_FSSAI_{fssai_status}", "OUTLET", outlet["id"])
+            return ok(_row_to_outlet(conn.execute("SELECT * FROM outlets WHERE id=?", (outlet["id"],)).fetchone(), conn), reload_info)
+
+        # ===================================================================
+        # Provider / Driver Food Delivery Offers & Active Food Jobs
+        # ===================================================================
+        if method == "GET" and path == "/api/v1/providers/food-offers":
+            prov = _caller_provider_row()
+            if not prov and not _is_ops_role():
+                return err("PROVIDER_NOT_FOUND", "No provider profile linked to this account", 404)
+            now = db.utc_now_iso()
+            _sweep_and_dispatch_food_orders(conn, now)
+            pid = prov["id"] if prov else (qs.get("providerId", [None])[0] or "")
+            rows = conn.execute(
+                """SELECT fdo.id AS offer_id, fdo.status AS offer_status, fdo.offered_earnings_paise, fdo.expires_at,
+                          fo.id AS order_id, fo.order_code, fo.status AS order_status, fo.delivery_label,
+                          fo.delivery_lat, fo.delivery_lng, fo.promised_prep_at, fo.total_paise, fo.payment_mode,
+                          o.name AS outlet_name, o.address_text AS outlet_address, o.lat AS outlet_lat, o.lng AS outlet_lng
+                   FROM food_delivery_offers fdo
+                   JOIN food_orders fo ON fo.id = fdo.food_order_id
+                   JOIN outlets o ON o.id = fo.outlet_id
+                   WHERE fdo.provider_id=? AND fdo.status='SENT' AND fo.provider_id IS NULL
+                   ORDER BY fdo.created_at DESC""",
+                (pid,),
+            ).fetchall()
+            upcoming_prep = conn.execute(
+                "SELECT COUNT(*) FROM food_orders WHERE status='ACCEPTED_PREPARING' AND provider_id IS NULL"
+            ).fetchone()[0]
+            offers_out = [
+                {
+                    "id": r["offer_id"],
+                    "foodOrderId": r["order_id"],
+                    "orderCode": r["order_code"],
+                    "outletName": r["outlet_name"],
+                    "outletAddress": r["outlet_address"] or "",
+                    "outletLat": float(r["outlet_lat"]),
+                    "outletLng": float(r["outlet_lng"]),
+                    "deliveryLabel": r["delivery_label"],
+                    "deliveryLat": float(r["delivery_lat"]),
+                    "deliveryLng": float(r["delivery_lng"]),
+                    "offeredEarningsPaise": int(r["offered_earnings_paise"]),
+                    "totalPaise": int(r["total_paise"]),
+                    "paymentMode": r["payment_mode"],
+                    "orderStatus": r["order_status"],
+                    "promisedPrepAt": r["promised_prep_at"],
+                    "expiresAt": r["expires_at"],
+                }
+                for r in rows
+            ]
+            return ok({"offers": offers_out, "upcomingPreparingCount": int(upcoming_prep)}, reload_info)
+
+        m = re.fullmatch(r"/api/v1/providers/food-offers/([^/]+)/accept", path)
+        if method == "POST" and m:
+            offer_id = m.group(1)
+            prov = _caller_provider_row()
+            if not prov:
+                return err("PROVIDER_NOT_FOUND", "Provider profile required", 404)
+            now = db.utc_now_iso()
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                offer = conn.execute("SELECT * FROM food_delivery_offers WHERE id=?", (offer_id,)).fetchone()
+                if not offer:
+                    conn.execute("ROLLBACK")
+                    return err("OFFER_NOT_FOUND", "Food offer not found", 404)
+                if offer["provider_id"] != prov["id"]:
+                    conn.execute("ROLLBACK")
+                    return err("FORBIDDEN", "Offer belongs to another driver", 403)
+                if (prov["provider_type"] or "DRIVER") == "COURIER":
+                    conn.execute("ROLLBACK")
+                    return err("ROLE_MISMATCH", "Courier accounts cannot accept food delivery offers", 403)
+                if offer["status"] != "SENT":
+                    conn.execute("ROLLBACK")
+                    return err("OFFER_UNAVAILABLE", f"Offer is already {offer['status']}", 409)
+                order = conn.execute("SELECT * FROM food_orders WHERE id=?", (offer["food_order_id"],)).fetchone()
+                if not order or order["provider_id"] is not None:
+                    conn.execute("ROLLBACK")
+                    return err("ALREADY_ASSIGNED", "Another driver already accepted this delivery", 409)
+                next_st = "READY_FOR_PICKUP" if order["ready_at"] else "DRIVER_ASSIGNED"
+                upd = conn.execute(
+                    "UPDATE food_orders SET provider_id=?, status=?, updated_at=? WHERE id=? AND provider_id IS NULL",
+                    (prov["id"], next_st, now, order["id"]),
+                )
+                if upd.rowcount != 1:
+                    conn.execute("ROLLBACK")
+                    return err("ALREADY_ASSIGNED", "Another driver already accepted this delivery", 409)
+                conn.execute("UPDATE food_delivery_offers SET status='ACCEPTED', responded_at=? WHERE id=?", (now, offer_id))
+                conn.execute(
+                    "UPDATE food_delivery_offers SET status='CANCELLED', responded_at=? WHERE food_order_id=? AND id!=? AND status='SENT'",
+                    (now, order["id"], offer_id),
+                )
+                conn.execute("UPDATE providers SET current_status='ON_TRIP' WHERE id=?", (prov["id"],))
+                log_status(conn, "FOOD_ORDER", order["id"], order["status"], next_st, uid)
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+            return ok(_row_to_food_order(conn.execute("SELECT * FROM food_orders WHERE id=?", (offer["food_order_id"],)).fetchone(), conn), reload_info)
+
+        m = re.fullmatch(r"/api/v1/providers/food-offers/([^/]+)/decline", path)
+        if method == "POST" and m:
+            prov = _caller_provider_row()
+            offer = conn.execute("SELECT * FROM food_delivery_offers WHERE id=?", (m.group(1),)).fetchone()
+            if not offer:
+                return err("OFFER_NOT_FOUND", "Offer not found", 404)
+            if not _is_ops_role() and (not prov or offer["provider_id"] != prov["id"]):
+                return err("FORBIDDEN", "Offer belongs to another driver", 403)
+            if offer["status"] == "SENT":
+                conn.execute("UPDATE food_delivery_offers SET status='DECLINED', responded_at=? WHERE id=?", (db.utc_now_iso(), offer["id"]))
+            return ok({"offerId": offer["id"], "status": "DECLINED"}, reload_info)
+
+        if method == "GET" and path == "/api/v1/providers/food-jobs/active":
+            prov = _caller_provider_row()
+            if not prov:
+                return ok({"activeJob": None}, reload_info)
+            r = conn.execute(
+                """SELECT * FROM food_orders
+                   WHERE provider_id=? AND status IN ('DRIVER_ASSIGNED','READY_FOR_PICKUP','PICKED_UP')
+                   ORDER BY updated_at DESC LIMIT 1""",
+                (prov["id"],),
+            ).fetchone()
+            return ok({"activeJob": _row_to_food_order(r, conn) if r else None}, reload_info)
+
+        m = re.fullmatch(r"/api/v1/providers/food-jobs/([^/]+)/pickup", path)
+        if method == "POST" and m:
+            fid = m.group(1)
+            prov = _caller_provider_row()
+            r = conn.execute("SELECT * FROM food_orders WHERE id=?", (fid,)).fetchone()
+            if not r:
+                return err("NOT_FOUND", "Food order not found", 404)
+            if not _is_ops_role() and (not prov or r["provider_id"] != prov["id"]):
+                return err("FORBIDDEN", "Only the assigned driver can pick up", 403)
+            if r["status"] not in ("DRIVER_ASSIGNED", "READY_FOR_PICKUP"):
+                return err("INVALID_STATE", f"Cannot pick up order in state {r['status']}", 409)
+            otp_in = str(body.get("otp") or "").strip()
+            if otp_in != r["pickup_otp"]:
+                return err("INVALID_OTP", "Pickup OTP does not match the restaurant order code.", 400)
+            now = db.utc_now_iso()
+            conn.execute("UPDATE food_orders SET status='PICKED_UP', picked_up_at=?, updated_at=? WHERE id=?", (now, now, fid))
+            log_status(conn, "FOOD_ORDER", fid, r["status"], "PICKED_UP", uid)
+            return ok(_row_to_food_order(conn.execute("SELECT * FROM food_orders WHERE id=?", (fid,)).fetchone(), conn), reload_info)
+
+        m = re.fullmatch(r"/api/v1/providers/food-jobs/([^/]+)/deliver", path)
+        if method == "POST" and m:
+            fid = m.group(1)
+            prov = _caller_provider_row()
+            r = conn.execute("SELECT * FROM food_orders WHERE id=?", (fid,)).fetchone()
+            if not r:
+                return err("NOT_FOUND", "Food order not found", 404)
+            if not _is_ops_role() and (not prov or r["provider_id"] != prov["id"]):
+                return err("FORBIDDEN", "Only the assigned driver can complete delivery", 403)
+            if r["status"] != "PICKED_UP":
+                return err("INVALID_STATE", "Verify pickup OTP before marking delivered.", 409)
+            outlet = conn.execute("SELECT name FROM outlets WHERE id=?", (r["outlet_id"],)).fetchone()
+            now = db.utc_now_iso()
+            jid = db.new_id()
+            _ensure_food_ledger_accounts(conn, r["outlet_id"], outlet["name"] if outlet else "Restaurant", r["provider_id"])
+            total_p = int(r["total_paise"])
+            driver_p = int(r["driver_earnings_paise"])
+            merchant_p = int(r["merchant_net_paise"])
+            comm_p = int(r["commission_paise"])
+            gst_p = int(r["gst_paise"])
+            # Ensure exact DR == CR balance
+            cr_sum = driver_p + merchant_p + comm_p + gst_p
+            if cr_sum != total_p:
+                comm_p += (total_p - cr_sum)
+            entries = [
+                (f"PROVIDER_CASH_IN_HAND:{r['provider_id']}", "DR", total_p, "CASH_COLLECTED"),
+                (f"MERCHANT_PAYABLE:{r['outlet_id']}", "CR", merchant_p, "MERCHANT_NET"),
+                (f"PROVIDER_PAYABLE:{r['provider_id']}", "CR", driver_p, "DELIVERY_EARNINGS"),
+                ("PLATFORM_REVENUE", "CR", comm_p, "FOOD_COMMISSION"),
+                ("GST_9_5_PAYABLE", "CR", gst_p, "GST_9_5"),
+            ]
+            for acct, direction, amt, etype in entries:
+                if amt > 0:
+                    conn.execute(
+                        """INSERT INTO ledger_entries
+                           (id, journal_id, account_code, direction, amount_paise, entry_type, booking_id, memo, created_by, created_at)
+                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                        (db.new_id(), jid, acct, direction, amt, etype, fid, f"Food order {r['order_code']}", uid, now),
+                    )
+            conn.execute(
+                "UPDATE food_orders SET status='DELIVERED', payment_status='CASH_COLLECTED', delivered_at=?, updated_at=? WHERE id=?",
+                (now, now, fid),
+            )
+            owed_delta = max(0, total_p - driver_p)
+            conn.execute(
+                "UPDATE providers SET current_status='IDLE', cash_owed_paise = cash_owed_paise + ? WHERE id=?",
+                (owed_delta, r["provider_id"]),
+            )
+            log_status(conn, "FOOD_ORDER", fid, "PICKED_UP", "DELIVERED", uid)
+            log_audit(conn, uid, role, "FOOD_ORDER_DELIVERED", "FOOD_ORDER", fid, {"totalPaise": total_p})
+            return ok(_row_to_food_order(conn.execute("SELECT * FROM food_orders WHERE id=?", (fid,)).fetchone(), conn), reload_info)
+
+        # ===================================================================
+        # Parcel / Courier Delivery APIs (Customer + Courier + Admin)
+        # ===================================================================
+        if method == "POST" and path == "/api/v1/parcels/quotes":
+            flags = get_flags(conn)
+            if not flags.get("parcel_enabled"):
+                return err("FEATURE_DISABLED", "Parcel delivery is currently disabled.", 403)
+            p_lat = float(body.get("pickupLat", 24.8074))
+            p_lng = float(body.get("pickupLng", 93.9410))
+            d_lat = float(body.get("dropLat", 24.8039))
+            d_lng = float(body.get("dropLng", 93.9377))
+            route = get_shortest_road_route(p_lat, p_lng, d_lat, d_lng, store, conn)
+            dist_m = max(500, int(route["distanceM"]))
+            avail = conn.execute(
+                """SELECT COUNT(*) FROM providers
+                   WHERE verification_status='APPROVED' AND is_online=1 AND current_status='IDLE'
+                   AND provider_type='COURIER' AND cash_owed_paise < ?""",
+                (config.MAX_CASH_OWED_PAISE,),
+            ).fetchone()[0]
+            quotes = [_calculate_parcel_quote(code, dist_m) for code in ("SMALL", "MEDIUM", "LARGE")]
+            return ok({"distanceM": dist_m, "availableDrivers": int(avail), "availableCouriers": int(avail), "quotes": quotes}, reload_info)
+
+        if method == "POST" and path == "/api/v1/parcels/orders":
+            flags = get_flags(conn)
+            if not flags.get("parcel_enabled"):
+                return err("FEATURE_DISABLED", "Parcel delivery is currently disabled.", 403)
+            ikey, req_hash, cached = check_idempotency(conn, headers, uid, path, raw_body)
+            if cached:
+                return cached
+            pickup_label = str(body.get("pickupLabel") or "").strip()[:160]
+            drop_label = str(body.get("dropLabel") or "").strip()[:160]
+            if not pickup_label or not drop_label:
+                return err("INVALID_ADDRESS", "Pickup and drop-off addresses are required.", 400)
+            p_lat = float(body.get("pickupLat", 24.8074))
+            p_lng = float(body.get("pickupLng", 93.9410))
+            d_lat = float(body.get("dropLat", 24.8039))
+            d_lng = float(body.get("dropLng", 93.9377))
+            sender_name = str(body.get("senderName") or "").strip()[:80]
+            sender_phone = str(body.get("senderPhone") or "").strip()[:24]
+            pickup_note = str(body.get("pickupNote") or "").strip()[:240]
+            recipient_name = str(body.get("recipientName") or "").strip()[:80]
+            recipient_phone = str(body.get("recipientPhone") or "").strip()[:24]
+            drop_note = str(body.get("dropNote") or "").strip()[:240]
+            if not recipient_name or not recipient_phone:
+                return err("INVALID_RECIPIENT", "Recipient name and phone number are required.", 400)
+            pkg_size = str(body.get("packageSize") or "SMALL").upper()
+            if pkg_size not in config.PARCEL_SIZE_TIERS:
+                return err("INVALID_SIZE", "Package size must be SMALL, MEDIUM, or LARGE.", 400)
+            pkg_desc = str(body.get("packageDesc") or "General parcel").strip()[:200]
+            try:
+                weight_kg = max(0.1, min(float(config.PARCEL_SIZE_TIERS[pkg_size]["maxWeightKg"]), float(body.get("weightKg", 1.0))))
+            except (TypeError, ValueError):
+                weight_kg = 1.0
+            payment_mode = str(body.get("paymentMode") or "CASH").upper()
+            if payment_mode == "UPI_ONLINE" and not flags.get("upi_online_enabled"):
+                return err("UPI_DISABLED", "Online UPI gateway is not enabled yet; use CASH.", 400)
+            route = get_shortest_road_route(p_lat, p_lng, d_lat, d_lng, store, conn)
+            q = _calculate_parcel_quote(pkg_size, max(500, int(route["distanceM"])))
+            now = db.utc_now_iso()
+            pid_order = db.new_id()
+            code = f"PCL-{secrets.randbelow(9000) + 1000}"
+            pickup_otp = f"{secrets.randbelow(9000) + 1000}"
+            delivery_otp = f"{secrets.randbelow(9000) + 1000}"
+            conn.execute(
+                """INSERT INTO parcel_orders
+                   (id, order_code, customer_id, provider_id, zone_code, status,
+                    pickup_label, pickup_lat, pickup_lng, sender_name, sender_phone, pickup_note,
+                    drop_label, drop_lat, drop_lng, recipient_name, recipient_phone, drop_note,
+                    package_size, package_desc, weight_kg, distance_m, payment_mode, payment_status,
+                    base_paise, distance_paise, subtotal_paise, gst_paise, commission_paise, driver_earnings_paise, total_paise,
+                    pickup_otp, delivery_otp, created_at, updated_at)
+                   VALUES (?, ?, ?, NULL, 'IMPHAL_CORE', 'REQUESTED',
+                           ?, ?, ?, ?, ?, ?,
+                           ?, ?, ?, ?, ?, ?,
+                           ?, ?, ?, ?, ?, 'PENDING',
+                           ?, ?, ?, ?, ?, ?, ?,
+                           ?, ?, ?, ?)""",
+                (
+                    pid_order, code, uid,
+                    pickup_label, p_lat, p_lng, sender_name, sender_phone, pickup_note,
+                    drop_label, d_lat, d_lng, recipient_name, recipient_phone, drop_note,
+                    pkg_size, pkg_desc, weight_kg, q["distanceM"], payment_mode,
+                    q["basePaise"], q["distancePaise"], q["subtotalPaise"], q["gstPaise"], q["commissionPaise"], q["driverEarningsPaise"], q["totalPaise"],
+                    pickup_otp, delivery_otp, now, now,
+                ),
+            )
+            log_status(conn, "PARCEL_ORDER", pid_order, None, "REQUESTED", uid)
+            po_row = conn.execute("SELECT * FROM parcel_orders WHERE id=?", (pid_order,)).fetchone()
+            offers_sent = _fan_out_parcel_offers(conn, po_row, now)
+            res_data = _row_to_parcel_order(conn.execute("SELECT * FROM parcel_orders WHERE id=?", (pid_order,)).fetchone(), conn)
+            res_data["offersSent"] = offers_sent
+            log_audit(conn, uid, role, "PARCEL_ORDER_PLACED", "PARCEL_ORDER", pid_order, {"packageSize": pkg_size, "totalPaise": q["totalPaise"]})
+            st_c, resp = ok(res_data, reload_info, 201)
+            save_idempotency(conn, ikey, uid, path, req_hash, st_c, resp)
+            return st_c, resp
+
+        if method == "GET" and path == "/api/v1/parcels/orders":
+            now = db.utc_now_iso()
+            _sweep_parcel_offers(conn, now)
+            rows = conn.execute(
+                "SELECT * FROM parcel_orders WHERE customer_id=? ORDER BY created_at DESC LIMIT 30",
+                (uid,),
+            ).fetchall()
+            return ok({"orders": [_row_to_parcel_order(r, conn) for r in rows]}, reload_info)
+
+        m = re.fullmatch(r"/api/v1/parcels/orders/([^/]+)", path)
+        if method == "GET" and m:
+            now = db.utc_now_iso()
+            _sweep_parcel_offers(conn, now)
+            r = conn.execute("SELECT * FROM parcel_orders WHERE id=?", (m.group(1),)).fetchone()
+            if not r:
+                return err("NOT_FOUND", "Parcel order not found", 404)
+            prov = _caller_provider_row()
+            if r["customer_id"] != uid and not _is_ops_role() and (not prov or r["provider_id"] != prov["id"]):
+                return err("FORBIDDEN", "Not allowed to view this parcel", 403)
+            return ok(_row_to_parcel_order(r, conn), reload_info)
+
+        m = re.fullmatch(r"/api/v1/parcels/orders/([^/]+)/cancel", path)
+        if method == "POST" and m:
+            pid_order = m.group(1)
+            r = conn.execute("SELECT * FROM parcel_orders WHERE id=?", (pid_order,)).fetchone()
+            if not r:
+                return err("NOT_FOUND", "Parcel order not found", 404)
+            if r["customer_id"] != uid and not _is_ops_role():
+                return err("FORBIDDEN", "Only the sender or ops can cancel", 403)
+            if r["status"] in ("PICKED_UP", "DELIVERED", "CANCELLED"):
+                return err("INVALID_STATE", f"Cannot cancel parcel in state {r['status']}", 409)
+            now = db.utc_now_iso()
+            conn.execute("UPDATE parcel_orders SET status='CANCELLED', updated_at=? WHERE id=?", (now, pid_order))
+            conn.execute("UPDATE parcel_delivery_offers SET status='CANCELLED', responded_at=? WHERE parcel_order_id=? AND status='SENT'", (now, pid_order))
+            if r["provider_id"]:
+                conn.execute("UPDATE providers SET current_status='IDLE' WHERE id=?", (r["provider_id"],))
+            log_status(conn, "PARCEL_ORDER", pid_order, r["status"], "CANCELLED", uid)
+            return ok(_row_to_parcel_order(conn.execute("SELECT * FROM parcel_orders WHERE id=?", (pid_order,)).fetchone(), conn), reload_info)
+
+        # ---- Provider / Courier Parcel Offers & Active Parcel Jobs ----
+        if method == "GET" and path == "/api/v1/providers/parcel-offers":
+            prov = _caller_provider_row()
+            if not prov and not _is_ops_role():
+                return err("PROVIDER_NOT_FOUND", "No provider profile linked to this account", 404)
+            now = db.utc_now_iso()
+            _sweep_parcel_offers(conn, now)
+            pid = prov["id"] if prov else (qs.get("providerId", [None])[0] or "")
+            rows = conn.execute(
+                """SELECT pdo.id AS offer_id, pdo.offered_earnings_paise, pdo.expires_at,
+                          po.id AS order_id, po.order_code, po.status AS order_status,
+                          po.pickup_label, po.pickup_lat, po.pickup_lng,
+                          po.drop_label, po.drop_lat, po.drop_lng,
+                          po.package_size, po.package_desc, po.weight_kg, po.distance_m,
+                          po.total_paise, po.payment_mode, po.sender_name, po.recipient_name
+                   FROM parcel_delivery_offers pdo
+                   JOIN parcel_orders po ON po.id = pdo.parcel_order_id
+                   WHERE pdo.provider_id=? AND pdo.status='SENT' AND po.provider_id IS NULL
+                   ORDER BY pdo.created_at DESC""",
+                (pid,),
+            ).fetchall()
+            offers_out = [
+                {
+                    "id": r["offer_id"],
+                    "parcelOrderId": r["order_id"],
+                    "orderCode": r["order_code"],
+                    "pickupLabel": r["pickup_label"],
+                    "pickupLat": float(r["pickup_lat"]),
+                    "pickupLng": float(r["pickup_lng"]),
+                    "dropLabel": r["drop_label"],
+                    "dropLat": float(r["drop_lat"]),
+                    "dropLng": float(r["drop_lng"]),
+                    "packageSize": r["package_size"],
+                    "packageDesc": r["package_desc"] or "",
+                    "weightKg": float(r["weight_kg"] or 1.0),
+                    "distanceM": int(r["distance_m"] or 0),
+                    "senderName": r["sender_name"] or "",
+                    "recipientName": r["recipient_name"] or "",
+                    "offeredEarningsPaise": int(r["offered_earnings_paise"]),
+                    "totalPaise": int(r["total_paise"]),
+                    "paymentMode": r["payment_mode"],
+                    "orderStatus": r["order_status"],
+                    "expiresAt": r["expires_at"],
+                }
+                for r in rows
+            ]
+            return ok({"offers": offers_out}, reload_info)
+
+        m = re.fullmatch(r"/api/v1/providers/parcel-offers/([^/]+)/accept", path)
+        if method == "POST" and m:
+            offer_id = m.group(1)
+            prov = _caller_provider_row()
+            if not prov:
+                return err("PROVIDER_NOT_FOUND", "Provider profile required", 404)
+            now = db.utc_now_iso()
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                offer = conn.execute("SELECT * FROM parcel_delivery_offers WHERE id=?", (offer_id,)).fetchone()
+                if not offer:
+                    conn.execute("ROLLBACK")
+                    return err("OFFER_NOT_FOUND", "Parcel offer not found", 404)
+                if offer["provider_id"] != prov["id"]:
+                    conn.execute("ROLLBACK")
+                    return err("FORBIDDEN", "Offer belongs to another courier", 403)
+                if (prov["provider_type"] or "DRIVER") != "COURIER":
+                    conn.execute("ROLLBACK")
+                    return err("ROLE_MISMATCH", "Only dedicated parcel courier accounts can accept parcel offers", 403)
+                if offer["status"] != "SENT":
+                    conn.execute("ROLLBACK")
+                    return err("OFFER_UNAVAILABLE", f"Offer is already {offer['status']}", 409)
+                order = conn.execute("SELECT * FROM parcel_orders WHERE id=?", (offer["parcel_order_id"],)).fetchone()
+                if not order or order["provider_id"] is not None:
+                    conn.execute("ROLLBACK")
+                    return err("ALREADY_ASSIGNED", "Another courier already accepted this parcel", 409)
+                upd = conn.execute(
+                    "UPDATE parcel_orders SET provider_id=?, status='DRIVER_ASSIGNED', accepted_at=?, updated_at=? WHERE id=? AND provider_id IS NULL",
+                    (prov["id"], now, now, order["id"]),
+                )
+                if upd.rowcount != 1:
+                    conn.execute("ROLLBACK")
+                    return err("ALREADY_ASSIGNED", "Another courier already accepted this parcel", 409)
+                conn.execute("UPDATE parcel_delivery_offers SET status='ACCEPTED', responded_at=? WHERE id=?", (now, offer_id))
+                conn.execute(
+                    "UPDATE parcel_delivery_offers SET status='CANCELLED', responded_at=? WHERE parcel_order_id=? AND id!=? AND status='SENT'",
+                    (now, order["id"], offer_id),
+                )
+                conn.execute("UPDATE providers SET current_status='ON_TRIP' WHERE id=?", (prov["id"],))
+                log_status(conn, "PARCEL_ORDER", order["id"], order["status"], "DRIVER_ASSIGNED", uid)
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+            return ok(_row_to_parcel_order(conn.execute("SELECT * FROM parcel_orders WHERE id=?", (offer["parcel_order_id"],)).fetchone(), conn), reload_info)
+
+        m = re.fullmatch(r"/api/v1/providers/parcel-offers/([^/]+)/decline", path)
+        if method == "POST" and m:
+            prov = _caller_provider_row()
+            offer = conn.execute("SELECT * FROM parcel_delivery_offers WHERE id=?", (m.group(1),)).fetchone()
+            if not offer:
+                return err("OFFER_NOT_FOUND", "Offer not found", 404)
+            if not _is_ops_role() and (not prov or offer["provider_id"] != prov["id"]):
+                return err("FORBIDDEN", "Offer belongs to another courier", 403)
+            if offer["status"] == "SENT":
+                conn.execute("UPDATE parcel_delivery_offers SET status='DECLINED', responded_at=? WHERE id=?", (db.utc_now_iso(), offer["id"]))
+            return ok({"offerId": offer["id"], "status": "DECLINED"}, reload_info)
+
+        if method == "GET" and path == "/api/v1/providers/parcel-jobs/active":
+            prov = _caller_provider_row()
+            if not prov:
+                return ok({"activeJob": None}, reload_info)
+            r = conn.execute(
+                """SELECT * FROM parcel_orders
+                   WHERE provider_id=? AND status IN ('DRIVER_ASSIGNED','PICKED_UP')
+                   ORDER BY updated_at DESC LIMIT 1""",
+                (prov["id"],),
+            ).fetchone()
+            return ok({"activeJob": _row_to_parcel_order(r, conn) if r else None}, reload_info)
+
+        m = re.fullmatch(r"/api/v1/providers/parcel-jobs/([^/]+)/pickup", path)
+        if method == "POST" and m:
+            pid_order = m.group(1)
+            prov = _caller_provider_row()
+            r = conn.execute("SELECT * FROM parcel_orders WHERE id=?", (pid_order,)).fetchone()
+            if not r:
+                return err("NOT_FOUND", "Parcel order not found", 404)
+            if not _is_ops_role() and (not prov or r["provider_id"] != prov["id"]):
+                return err("FORBIDDEN", "Only the assigned courier can pick up", 403)
+            if r["status"] != "DRIVER_ASSIGNED":
+                return err("INVALID_STATE", f"Cannot pick up parcel in state {r['status']}", 409)
+            otp_in = str(body.get("otp") or "").strip()
+            if otp_in != r["pickup_otp"]:
+                return err("INVALID_OTP", "Pickup OTP does not match the sender code.", 400)
+            now = db.utc_now_iso()
+            conn.execute("UPDATE parcel_orders SET status='PICKED_UP', picked_up_at=?, updated_at=? WHERE id=?", (now, now, pid_order))
+            log_status(conn, "PARCEL_ORDER", pid_order, "DRIVER_ASSIGNED", "PICKED_UP", uid)
+            return ok(_row_to_parcel_order(conn.execute("SELECT * FROM parcel_orders WHERE id=?", (pid_order,)).fetchone(), conn), reload_info)
+
+        m = re.fullmatch(r"/api/v1/providers/parcel-jobs/([^/]+)/deliver", path)
+        if method == "POST" and m:
+            pid_order = m.group(1)
+            prov = _caller_provider_row()
+            r = conn.execute("SELECT * FROM parcel_orders WHERE id=?", (pid_order,)).fetchone()
+            if not r:
+                return err("NOT_FOUND", "Parcel order not found", 404)
+            if not _is_ops_role() and (not prov or r["provider_id"] != prov["id"]):
+                return err("FORBIDDEN", "Only the assigned courier can complete delivery", 403)
+            if r["status"] != "PICKED_UP":
+                return err("INVALID_STATE", "Verify pickup OTP before marking delivered.", 409)
+            otp_in = str(body.get("otp") or "").strip()
+            if otp_in != r["delivery_otp"]:
+                return err("INVALID_OTP", "Delivery OTP does not match the recipient code.", 400)
+            now = db.utc_now_iso()
+            jid = db.new_id()
+            _ensure_parcel_ledger_accounts(conn, r["provider_id"])
+            total_p = int(r["total_paise"])
+            driver_p = int(r["driver_earnings_paise"])
+            comm_p = int(r["commission_paise"])
+            gst_p = int(r["gst_paise"])
+            cr_sum = driver_p + comm_p + gst_p
+            if cr_sum != total_p:
+                comm_p += (total_p - cr_sum)
+            entries = [
+                (f"PROVIDER_CASH_IN_HAND:{r['provider_id']}", "DR", total_p, "PARCEL_CASH_COLLECTED"),
+                (f"PROVIDER_PAYABLE:{r['provider_id']}", "CR", driver_p, "PARCEL_EARNINGS"),
+                ("PLATFORM_REVENUE", "CR", comm_p, "PARCEL_COMMISSION"),
+                ("GST_9_5_PAYABLE", "CR", gst_p, "GST_9_5"),
+            ]
+            for acct, direction, amt, etype in entries:
+                if amt > 0:
+                    conn.execute(
+                        """INSERT INTO ledger_entries
+                           (id, journal_id, account_code, direction, amount_paise, entry_type, booking_id, memo, created_by, created_at)
+                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                        (db.new_id(), jid, acct, direction, amt, etype, pid_order, f"Parcel order {r['order_code']}", uid, now),
+                    )
+            conn.execute(
+                "UPDATE parcel_orders SET status='DELIVERED', payment_status='CASH_COLLECTED', delivered_at=?, updated_at=? WHERE id=?",
+                (now, now, pid_order),
+            )
+            owed_delta = max(0, total_p - driver_p)
+            conn.execute(
+                "UPDATE providers SET current_status='IDLE', cash_owed_paise = cash_owed_paise + ? WHERE id=?",
+                (owed_delta, r["provider_id"]),
+            )
+            log_status(conn, "PARCEL_ORDER", pid_order, "PICKED_UP", "DELIVERED", uid)
+            log_audit(conn, uid, role, "PARCEL_ORDER_DELIVERED", "PARCEL_ORDER", pid_order, {"totalPaise": total_p})
+            return ok(_row_to_parcel_order(conn.execute("SELECT * FROM parcel_orders WHERE id=?", (pid_order,)).fetchone(), conn), reload_info)
+
+        # ---- Admin Parcel Courier Board ----
+        if method == "GET" and path == "/api/v1/admin/parcels":
+            if not _is_ops_role():
+                return err("FORBIDDEN", "Ops/Admin role required", 403)
+            now = db.utc_now_iso()
+            _sweep_parcel_offers(conn, now)
+            rows = conn.execute("SELECT * FROM parcel_orders ORDER BY created_at DESC LIMIT 60").fetchall()
+            return ok({"orders": [_row_to_parcel_order(r, conn) for r in rows]}, reload_info)
+
+        m = re.fullmatch(r"/api/v1/admin/parcels/([^/]+)/cancel", path)
+        if method == "POST" and m:
+            if not _is_ops_role():
+                return err("FORBIDDEN", "Ops/Admin role required", 403)
+            pid_order = m.group(1)
+            r = conn.execute("SELECT * FROM parcel_orders WHERE id=?", (pid_order,)).fetchone()
+            if not r:
+                return err("NOT_FOUND", "Parcel order not found", 404)
+            if r["status"] in ("DELIVERED", "CANCELLED"):
+                return err("INVALID_STATE", f"Cannot cancel parcel in state {r['status']}", 409)
+            now = db.utc_now_iso()
+            conn.execute("UPDATE parcel_orders SET status='CANCELLED', updated_at=? WHERE id=?", (now, pid_order))
+            conn.execute("UPDATE parcel_delivery_offers SET status='CANCELLED', responded_at=? WHERE parcel_order_id=? AND status='SENT'", (now, pid_order))
+            if r["provider_id"]:
+                conn.execute("UPDATE providers SET current_status='IDLE' WHERE id=?", (r["provider_id"],))
+            log_status(conn, "PARCEL_ORDER", pid_order, r["status"], "CANCELLED", uid)
+            log_audit(conn, uid, role, "PARCEL_OPS_CANCEL", "PARCEL_ORDER", pid_order)
+            return ok(_row_to_parcel_order(conn.execute("SELECT * FROM parcel_orders WHERE id=?", (pid_order,)).fetchone(), conn), reload_info)
 
         return err("NOT_FOUND", f"No route for {method} {path}", 404)
     finally:

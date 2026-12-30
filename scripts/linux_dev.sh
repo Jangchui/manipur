@@ -6,11 +6,13 @@ set -euo pipefail
 # Flutter app(s) natively on Linux WITHOUT the Android emulator, Gradle, or a JVM.
 #
 # Usage:
-#   ./scripts/linux_dev.sh                         # Server + Provider + Customer (sequential build)
+#   ./scripts/linux_dev.sh                         # Server + Provider1 (Delivery) + Provider2 (Restaurant) + Provider3 (Courier) + Customer
 #   ./scripts/linux_dev.sh --fresh                 # Stop old server/apps, RESET DB, start all fresh
 #   ./scripts/linux_dev.sh both [API_URL]          # Same as default
 #   ./scripts/linux_dev.sh customer [API_URL]      # Server + Customer app only
-#   ./scripts/linux_dev.sh provider [API_URL]      # Server + Driver/Receiver app only
+#   ./scripts/linux_dev.sh provider [API_URL]      # Server + Provider1 (Delivery) app only
+#   ./scripts/linux_dev.sh provider2 [API_URL]     # Server + Provider2 (Restaurant) app only
+#   ./scripts/linux_dev.sh provider3 [API_URL]     # Server + Provider3 (Parcel Courier) app only
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 FRESH=0
@@ -35,10 +37,10 @@ CONTROL_PORT="${CONTROL_PORT:-8000}"
 case "$MODE" in
   fresh)
     FRESH=1
-    APPS=("provider" "customer")
+    APPS=("provider" "provider2" "provider3" "customer")
     ;;
   both|all)
-    APPS=("provider" "customer")
+    APPS=("provider" "provider2" "provider3" "customer")
     ;;
   customer)
     APPS=("customer")
@@ -46,8 +48,14 @@ case "$MODE" in
   provider|driver|receiver)
     APPS=("provider")
     ;;
+  provider2|merchant|restaurant)
+    APPS=("provider2")
+    ;;
+  provider3|courier|parcel)
+    APPS=("provider3")
+    ;;
   *)
-    echo "Usage: ./scripts/linux_dev.sh [both|customer|provider|fresh] [API_BASE_URL] [--fresh]"
+    echo "Usage: ./scripts/linux_dev.sh [both|customer|provider|provider2|provider3|fresh] [API_BASE_URL] [--fresh]"
     exit 1
     ;;
 esac
@@ -80,13 +88,15 @@ cleanup() {
   echo ""
   echo "[SHUTDOWN] Stopping watcher, app(s), and server started by this script..."
   exec 9>&- 2>/dev/null || true
+  exec 8>&- 2>/dev/null || true
+  exec 7>&- 2>/dev/null || true
   for pid in "${BG_PIDS[@]:-}"; do
     [[ -n "$pid" ]] && kill "$pid" 2>/dev/null || true
   done
   for pf in "${PID_FILES[@]:-}"; do
     [[ -n "$pf" ]] && rm -f "$pf"
   done
-  rm -f /tmp/manipur_driver_linux_in.fifo 2>/dev/null || true
+  rm -f /tmp/manipur_driver_linux_in.fifo /tmp/manipur_provider2_linux_in.fifo /tmp/manipur_provider3_linux_in.fifo 2>/dev/null || true
 }
 trap cleanup EXIT INT TERM
 
@@ -94,7 +104,7 @@ trap cleanup EXIT INT TERM
 SERVER_FLAGS=()
 if [[ "$FRESH" -eq 1 ]]; then
   echo "[FRESH] Stopping any previous server / Flutter Linux processes..."
-  for pf in /tmp/flutter_linux_provider.pid /tmp/flutter_linux_customer.pid; do
+  for pf in /tmp/flutter_linux_provider.pid /tmp/flutter_linux_provider2.pid /tmp/flutter_linux_provider3.pid /tmp/flutter_linux_customer.pid; do
     if [[ -f "$pf" ]]; then
       OLD_PID="$(cat "$pf" 2>/dev/null || true)"
       [[ -n "$OLD_PID" ]] && kill "$OLD_PID" 2>/dev/null || true
@@ -102,7 +112,8 @@ if [[ "$FRESH" -eq 1 ]]; then
     fi
   done
   pkill -f "dev-server/server.py" 2>/dev/null || true
-  rm -f /tmp/manipur_driver_linux_in.fifo /tmp/manipur_driver_linux.log /tmp/manipur_api.log 2>/dev/null || true
+  rm -f /tmp/manipur_driver_linux_in.fifo /tmp/manipur_provider2_linux_in.fifo /tmp/manipur_provider3_linux_in.fifo /tmp/manipur_driver_linux.log /tmp/manipur_provider2_linux.log /tmp/manipur_provider3_linux.log /tmp/manipur_api.log 2>/dev/null || true
+  rm -rf /tmp/manipur_provider1_data /tmp/manipur_provider2_data /tmp/manipur_provider3_data 2>/dev/null || true
   sleep 0.6
   echo "[FRESH] Database will be reset & re-seeded cleanly (ride_enabled=ON, 0 stale rides/quotes)."
   SERVER_FLAGS+=("--reset-db")
@@ -129,8 +140,10 @@ echo "[API] Confirmed healthy at http://127.0.0.1:8080/api/v1/health"
 
 # 2. Ensure Linux runner exists & packages are resolved
 for APP in "${APPS[@]}"; do
-  APP_DIR="$ROOT/apps/${APP}-app"
-  PROJ_NAME="manipur_${APP}_app"
+  SRC_APP="$APP"
+  [[ "$APP" == "provider2" || "$APP" == "provider3" ]] && SRC_APP="provider"
+  APP_DIR="$ROOT/apps/${SRC_APP}-app"
+  PROJ_NAME="manipur_${SRC_APP}_app"
   if [[ ! -d "$APP_DIR/linux" ]]; then
     echo "[FLUTTER] Generating Linux desktop runner for $PROJ_NAME ..."
     BACKUP_DIR="$(mktemp -d)"
@@ -182,8 +195,12 @@ def reload_app(app: str):
         except Exception:
             pass
 
+def src_app_dir(app: str) -> Path:
+    base = "provider" if app in ("provider2", "provider3") else app
+    return root / "apps" / f"{base}-app" / "lib"
+
 last_core = snap(core_dir)
-last_apps = {a: snap(root / "apps" / f"{a}-app" / "lib") for a in apps}
+last_apps = {a: snap(src_app_dir(a)) for a in apps}
 pending_apps = set()
 pending_since = 0.0
 
@@ -196,7 +213,7 @@ while True:
         pending_apps.update(apps)
         changed = True
     for a in apps:
-        cur_a = snap(root / "apps" / f"{a}-app" / "lib")
+        cur_a = snap(src_app_dir(a))
         if cur_a != last_apps[a]:
             last_apps[a] = cur_a
             pending_apps.add(a)
@@ -214,30 +231,55 @@ PY
 BG_PIDS+=($!)
 
 # 4. Launch app(s) natively on Linux
+mkdir -p /tmp/manipur_provider1_data /tmp/manipur_provider2_data /tmp/manipur_provider3_data
+
 if [[ "${#APPS[@]}" -eq 1 ]]; then
   APP="${APPS[0]}"
+  SRC_APP="$APP"
+  DATA_HOME_ENV=""
+  if [[ "$APP" == "provider" ]]; then
+    DATA_HOME_ENV="/tmp/manipur_provider1_data"
+  elif [[ "$APP" == "provider2" ]]; then
+    SRC_APP="provider"
+    DATA_HOME_ENV="/tmp/manipur_provider2_data"
+  elif [[ "$APP" == "provider3" ]]; then
+    SRC_APP="provider"
+    DATA_HOME_ENV="/tmp/manipur_provider3_data"
+  fi
   PID_FILE="/tmp/flutter_linux_${APP}.pid"
   PID_FILES+=("$PID_FILE")
   rm -f "$PID_FILE"
-  echo "[OPENING] Launching $APP-app on Linux -> $API_URL (save any .dart or server .py file to live-edit!)"
-  cd "$ROOT/apps/${APP}-app"
-  flutter run -d linux --pid-file="$PID_FILE" --dart-define="API_BASE_URL=$API_URL"
+  echo "[OPENING] Launching $APP (from ${SRC_APP}-app) on Linux -> $API_URL (save any .dart or server .py file to live-edit!)"
+  cd "$ROOT/apps/${SRC_APP}-app"
+  if [[ -n "$DATA_HOME_ENV" ]]; then
+    XDG_DATA_HOME="$DATA_HOME_ENV" flutter run -d linux --pid-file="$PID_FILE" --dart-define="API_BASE_URL=$API_URL"
+  else
+    flutter run -d linux --pid-file="$PID_FILE" --dart-define="API_BASE_URL=$API_URL"
+  fi
 else
   PROV_PID_FILE="/tmp/flutter_linux_provider.pid"
+  PROV2_PID_FILE="/tmp/flutter_linux_provider2.pid"
+  PROV3_PID_FILE="/tmp/flutter_linux_provider3.pid"
   CUST_PID_FILE="/tmp/flutter_linux_customer.pid"
-  PID_FILES+=("$PROV_PID_FILE" "$CUST_PID_FILE")
-  rm -f "$PROV_PID_FILE" "$CUST_PID_FILE"
+  PID_FILES+=("$PROV_PID_FILE" "$PROV2_PID_FILE" "$PROV3_PID_FILE" "$CUST_PID_FILE")
+  rm -f "$PROV_PID_FILE" "$PROV2_PID_FILE" "$PROV3_PID_FILE" "$CUST_PID_FILE"
 
   DRIVER_LOG="/tmp/manipur_driver_linux.log"
   DRIVER_FIFO="/tmp/manipur_driver_linux_in.fifo"
-  rm -f "$DRIVER_FIFO"
-  mkfifo "$DRIVER_FIFO"
+  PROV2_LOG="/tmp/manipur_provider2_linux.log"
+  PROV2_FIFO="/tmp/manipur_provider2_linux_in.fifo"
+  PROV3_LOG="/tmp/manipur_provider3_linux.log"
+  PROV3_FIFO="/tmp/manipur_provider3_linux_in.fifo"
+  rm -f "$DRIVER_FIFO" "$PROV2_FIFO" "$PROV3_FIFO"
+  mkfifo "$DRIVER_FIFO" "$PROV2_FIFO" "$PROV3_FIFO"
   : > "$DRIVER_LOG"
+  : > "$PROV2_LOG"
+  : > "$PROV3_LOG"
 
-  echo "[OPENING 1/2] Launching Driver / Receiver app (provider-app) on Linux -> $API_URL ..."
+  echo "[OPENING 1/4] Launching Provider 1 — Ride & Food Driver (provider-app) on Linux -> $API_URL ..."
   (
     cd "$ROOT/apps/provider-app"
-    exec flutter run -d linux --pid-file="$PROV_PID_FILE" --dart-define="API_BASE_URL=$API_URL"
+    exec env XDG_DATA_HOME="/tmp/manipur_provider1_data" flutter run -d linux --pid-file="$PROV_PID_FILE" --dart-define="API_BASE_URL=$API_URL"
   ) < "$DRIVER_FIFO" > "$DRIVER_LOG" 2>&1 &
   DRIVER_PID=$!
   BG_PIDS+=("$DRIVER_PID")
@@ -256,10 +298,10 @@ with open(path, "r", errors="replace") as f:
 PY
   BG_PIDS+=($!)
 
-  echo "[WAIT] Waiting for Driver Linux build to finish before building Customer app (saves RAM)..."
+  echo "[WAIT] Waiting for Provider 1 build to finish before launching Provider 2 (saves RAM)..."
   for _ in $(seq 1 180); do
     if ! kill -0 "$DRIVER_PID" 2>/dev/null; then
-      echo "[ERROR] Driver app exited early! Check $DRIVER_LOG:"
+      echo "[ERROR] Provider 1 exited early! Check $DRIVER_LOG:"
       tail -n 30 "$DRIVER_LOG"
       exit 1
     fi
@@ -269,9 +311,79 @@ PY
     sleep 1
   done
 
-  echo "[OPENING 2/2] Launching Customer app (customer-app) on Linux -> $API_URL ..."
-  echo "[READY] Server (:8080 API / :$CONTROL_PORT Control Room) + Driver + Customer are all live!"
-  echo "[LOGS] Server: /tmp/manipur_api.log | Driver: /tmp/manipur_driver_linux.log"
+  echo "[OPENING 2/4] Launching Provider 2 — Restaurant (provider-app, isolated session) on Linux -> $API_URL ..."
+  (
+    cd "$ROOT/apps/provider-app"
+    exec env XDG_DATA_HOME="/tmp/manipur_provider2_data" flutter run -d linux --pid-file="$PROV2_PID_FILE" --dart-define="API_BASE_URL=$API_URL"
+  ) < "$PROV2_FIFO" > "$PROV2_LOG" 2>&1 &
+  PROV2_PID=$!
+  BG_PIDS+=("$PROV2_PID")
+
+  exec 8>"$PROV2_FIFO"
+  python3 - "$PROV2_LOG" <<'PY' &
+import sys, time
+path = sys.argv[1]
+with open(path, "r", errors="replace") as f:
+    while True:
+        line = f.readline()
+        if line:
+            print("[RESTAURANT] " + line, end="", flush=True)
+        else:
+            time.sleep(0.15)
+PY
+  BG_PIDS+=($!)
+
+  echo "[WAIT] Waiting for Provider 2 startup before launching Provider 3 (saves RAM)..."
+  for _ in $(seq 1 180); do
+    if ! kill -0 "$PROV2_PID" 2>/dev/null; then
+      echo "[ERROR] Provider 2 exited early! Check $PROV2_LOG:"
+      tail -n 30 "$PROV2_LOG"
+      exit 1
+    fi
+    if grep -qE "Flutter run key commands|A Dart VM Service|Syncing files to device" "$PROV2_LOG" 2>/dev/null; then
+      break
+    fi
+    sleep 1
+  done
+
+  echo "[OPENING 3/4] Launching Provider 3 — Parcel Courier (provider-app, isolated session) on Linux -> $API_URL ..."
+  (
+    cd "$ROOT/apps/provider-app"
+    exec env XDG_DATA_HOME="/tmp/manipur_provider3_data" flutter run -d linux --pid-file="$PROV3_PID_FILE" --dart-define="API_BASE_URL=$API_URL"
+  ) < "$PROV3_FIFO" > "$PROV3_LOG" 2>&1 &
+  PROV3_PID=$!
+  BG_PIDS+=("$PROV3_PID")
+
+  exec 7>"$PROV3_FIFO"
+  python3 - "$PROV3_LOG" <<'PY' &
+import sys, time
+path = sys.argv[1]
+with open(path, "r", errors="replace") as f:
+    while True:
+        line = f.readline()
+        if line:
+            print("[COURIER] " + line, end="", flush=True)
+        else:
+            time.sleep(0.15)
+PY
+  BG_PIDS+=($!)
+
+  echo "[WAIT] Waiting for Provider 3 startup before building Customer app (saves RAM)..."
+  for _ in $(seq 1 180); do
+    if ! kill -0 "$PROV3_PID" 2>/dev/null; then
+      echo "[ERROR] Provider 3 exited early! Check $PROV3_LOG:"
+      tail -n 30 "$PROV3_LOG"
+      exit 1
+    fi
+    if grep -qE "Flutter run key commands|A Dart VM Service|Syncing files to device" "$PROV3_LOG" 2>/dev/null; then
+      break
+    fi
+    sleep 1
+  done
+
+  echo "[OPENING 4/4] Launching Customer app (customer-app) on Linux -> $API_URL ..."
+  echo "[READY] Server (:8080 API / :$CONTROL_PORT Control Room) + Provider 1 (provider1/provider1) + Provider 2 (provider2/provider2) + Provider 3 (provider3/provider3) + Customer are all live!"
+  echo "[LOGS] Server: /tmp/manipur_api.log | Provider1: /tmp/manipur_driver_linux.log | Provider2: /tmp/manipur_provider2_linux.log | Provider3: /tmp/manipur_provider3_linux.log"
   cd "$ROOT/apps/customer-app"
   flutter run -d linux --pid-file="$CUST_PID_FILE" --dart-define="API_BASE_URL=$API_URL"
 fi

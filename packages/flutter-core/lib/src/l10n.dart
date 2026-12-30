@@ -39,4 +39,24 @@ class ManipurStrings {
   String get arrived => isMeitei ? 'ꯌꯧꯔꯦ' : 'I Have Arrived';
   String get startTrip => isMeitei ? 'ꯇ꯭ꯔꯤꯞ ꯍꯧꯕ' : 'Verify OTP & Start Trip';
   String get completeTrip => isMeitei ? 'ꯇ꯭ꯔꯤꯞ ꯂꯣꯏꯔꯦ' : 'Complete Trip (Cash Collected)';
+
+  // Unified super-app navigation & service labels
+  String get navHome => isMeitei ? 'ꯍꯣꯝ' : 'Home';
+  String get navServices => isMeitei ? 'ꯁꯦꯕꯥ' : 'Services';
+  String get navBookings => isMeitei ? 'ꯕꯨꯀꯤꯡ' : 'Bookings';
+  String get navActivity => isMeitei ? 'ꯊꯕꯛ' : 'Activity';
+  String get navProfile => isMeitei ? 'ꯄ꯭ꯔꯣꯐꯥꯏꯜ' : 'Profile';
+  String get publicTransport => isMeitei ? 'ꯄꯕ꯭ꯂꯤꯛ ꯇ꯭ꯔꯥꯟꯁꯄꯣꯔ꯭ꯠ' : 'Public Transit';
+  String get rideBooking => isMeitei ? 'ꯔꯥꯏꯗ ꯕꯨꯀꯤꯡ' : 'Ride Booking';
+  String get foodDelivery => isMeitei ? 'ꯆꯤꯟꯖꯥꯛ ꯗꯦꯂꯤꯚꯔꯤ' : 'Food Delivery';
+  String get parcelDelivery => isMeitei ? 'ꯄꯥꯔ꯭ꯁꯦꯜ ꯗꯦꯂꯤꯚꯔꯤ' : 'Parcel Delivery';
+  String get searchPrompt => isMeitei
+      ? 'ꯀꯗꯥꯏꯗ ꯆꯠꯀꯅꯤ ꯍꯥꯏꯕ ꯊꯤꯌꯨ?'
+      : 'Where to or what do you need?';
+
+  // Provider navigation labels
+  String get navDashboard => isMeitei ? 'ꯗꯦꯁꯕꯣꯔ꯭ꯗ' : 'Home';
+  String get navRequests => isMeitei ? 'ꯔꯤꯛꯋꯦꯁ꯭ꯠ' : 'Requests';
+  String get navEarnings => isMeitei ? 'ꯁꯦꯜ ꯊꯨꯝ' : 'Earnings';
+  String get navDocs => isMeitei ? 'ꯗꯣꯀꯨꯃꯦꯟ꯭ꯠ' : 'Docs';
 }

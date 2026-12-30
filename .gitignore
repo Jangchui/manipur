@@ -24,3 +24,7 @@ __pycache__/
 # OS / WSL artifacts
 *:Zone.Identifier
 .DS_Store
+
+# Raw large OSM GeoPackage source (imported into dev-server/data/*.db locally)
+assets/planet_*/
+assets/*.zip

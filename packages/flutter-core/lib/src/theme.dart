@@ -1,44 +1,101 @@
 import 'package:flutter/material.dart';
 
-/// Cohesive, modern blue-gradient design system for Manipur Super-App.
-/// Outdoor-readable high contrast with centered responsive layout on desktop & mobile.
+/// Refined, modern design system for Manipur Super-App.
+/// Original mobility cobalt + transit teal identity over calm neutral surfaces,
+/// tuned for high outdoor contrast, first-time smartphone clarity, and low-data devices.
 class ManipurTheme {
-  static const Color navy = Color(0xFF0F2B5B);
-  static const Color primaryBlue = Color(0xFF1D4ED8);
-  static const Color primaryBlueLight = Color(0xFF0EA5E9);
+  // Core brand identity (mobility cobalt + deep slate navy)
+  static const Color navy = Color(0xFF0B1F3A);
+  static const Color primaryBlue = Color(0xFF1A56DB);
+  static const Color primaryBlueLight = Color(0xFF0D9488);
   static const Color primaryBlueDark = Color(0xFF1E3A8A);
   // Compatibility aliases
-  static const Color primaryTeal = primaryBlue;
+  static const Color primaryTeal = Color(0xFF0D9488);
   static const Color primaryDark = primaryBlueDark;
 
-  static const Color surface = Color(0xFFF1F5F9);
-  static const Color surfaceSoft = Color(0xFFEFF6FF);
+  // Service category accents (cohesive soft tint + legible foreground)
+  static const Color rideColor = Color(0xFF1A56DB);
+  static const Color rideBg = Color(0xFFEFF4FF);
+  static const Color transitColor = Color(0xFF0D9488);
+  static const Color transitBg = Color(0xFFECFDF5);
+  static const Color foodColor = Color(0xFFC2410C);
+  static const Color foodBg = Color(0xFFFFF4ED);
+  static const Color parcelColor = Color(0xFFB45309);
+  static const Color parcelBg = Color(0xFFFFFBEB);
+  static const Color moreColor = Color(0xFF475569);
+  static const Color moreBg = Color(0xFFF1F5F9);
+
+  // Neutral surfaces & high-contrast typography
+  static const Color surface = Color(0xFFF6F8FB);
+  static const Color surfaceSoft = Color(0xFFEFF4FF);
+  static const Color surfaceElevated = Color(0xFFFFFFFF);
   static const Color ink = Color(0xFF0F172A);
+  static const Color inkSecondary = Color(0xFF334155);
   static const Color muted = Color(0xFF64748B);
-  static const Color border = Color(0xFFE2E8F0);
+  static const Color border = Color(0xFFE6ECF2);
+  static const Color borderStrong = Color(0xFFCBD5E1);
+
+  // Spacing & radius tokens (consistent 4pt grid across all apps)
+  static const double s4 = 4;
+  static const double s8 = 8;
+  static const double s12 = 12;
+  static const double s16 = 16;
+  static const double s20 = 20;
+  static const double s24 = 24;
+  static const double radiusSm = 10;
+  static const double radiusMd = 14;
+  static const double radiusLg = 18;
+  static const double radiusXl = 22;
+  static const Duration animFast = Duration(milliseconds: 160);
+  static const Duration animNormal = Duration(milliseconds: 240);
+
+  // Semantic feedback
   static const Color amber = Color(0xFFB45309);
   static const Color amberBg = Color(0xFFFEF3C7);
+  static const Color amberBorder = Color(0xFFFCD34D);
   static const Color danger = Color(0xFFDC2626);
   static const Color dangerBg = Color(0xFFFEE2E2);
+  static const Color dangerBorder = Color(0xFFFECACA);
   static const Color okGreen = Color(0xFF15803D);
+  static const Color onlineGreen = Color(0xFF16A34A);
   static const Color okBg = Color(0xFFDCFCE7);
+  static const Color okBorder = Color(0xFF86EFAC);
+  static const Color infoBorder = Color(0xFFBFDBFE);
 
   static const LinearGradient headerGradient = LinearGradient(
     begin: Alignment.topLeft,
     end: Alignment.bottomRight,
-    colors: [Color(0xFF0F2B5B), Color(0xFF1D4ED8), Color(0xFF0EA5E9)],
+    colors: [Color(0xFF0B1F3A), Color(0xFF1743B5)],
   );
 
   static const LinearGradient buttonGradient = LinearGradient(
     begin: Alignment.centerLeft,
     end: Alignment.centerRight,
-    colors: [Color(0xFF1E40AF), Color(0xFF0284C7)],
+    colors: [Color(0xFF1A56DB), Color(0xFF1D4ED8)],
+  );
+
+  static const LinearGradient foodGradient = LinearGradient(
+    begin: Alignment.topLeft,
+    end: Alignment.bottomRight,
+    colors: [Color(0xFFC2410C), Color(0xFFEA580C)],
+  );
+
+  static const LinearGradient parcelGradient = LinearGradient(
+    begin: Alignment.topLeft,
+    end: Alignment.bottomRight,
+    colors: [Color(0xFFB45309), Color(0xFFD97706)],
+  );
+
+  static const LinearGradient successGradient = LinearGradient(
+    begin: Alignment.centerLeft,
+    end: Alignment.centerRight,
+    colors: [Color(0xFF15803D), Color(0xFF16A34A)],
   );
 
   static const LinearGradient backgroundGradient = LinearGradient(
     begin: Alignment.topCenter,
     end: Alignment.bottomCenter,
-    colors: [Color(0xFFEBF3FF), Color(0xFFF8FAFC), Color(0xFFF1F5F9)],
+    colors: [Color(0xFFF6F8FB), Color(0xFFF4F6FA)],
   );
 
   static Widget gradientAppBarBackground() => const SizedBox.expand(
@@ -48,8 +105,8 @@ class ManipurTheme {
       );
 
   static Widget gradientScaffoldBody({required Widget child}) => SizedBox.expand(
-        child: DecoratedBox(
-          decoration: const BoxDecoration(gradient: backgroundGradient),
+        child: ColoredBox(
+          color: surface,
           child: child,
         ),
       );
@@ -63,10 +120,10 @@ class ManipurTheme {
         decoration: BoxDecoration(
           color: Colors.white,
           shape: BoxShape.circle,
-          border: Border.all(color: Colors.white.withValues(alpha: 0.85), width: 1.5),
+          border: Border.all(color: Colors.white.withValues(alpha: 0.9), width: 1.5),
           boxShadow: shadow
               ? const [
-                  BoxShadow(color: Color(0x330F2B5B), blurRadius: 14, offset: Offset(0, 6)),
+                  BoxShadow(color: Color(0x260B1F3A), blurRadius: 16, offset: Offset(0, 6)),
                 ]
               : const [],
         ),
@@ -84,20 +141,26 @@ class ManipurTheme {
       );
 
   /// Centers content cleanly on wide desktop windows while filling mobile screens.
-  static Widget pageFrame({required Widget child, double maxWidth = 480}) => Center(
+  static Widget pageFrame({required Widget child, double maxWidth = 520}) => Center(
         child: ConstrainedBox(
           constraints: BoxConstraints(maxWidth: maxWidth),
           child: child,
         ),
       );
 
-  /// Sleek card shadow tuned for crisp white surfaces over cool light canvas.
-  static List<BoxShadow> softShadow({Color color = const Color(0x141D4ED8)}) => [
-        BoxShadow(color: color, blurRadius: 20, offset: const Offset(0, 8)),
-        const BoxShadow(color: Color(0x080F172A), blurRadius: 4, offset: Offset(0, 1)),
+  /// Soft neutral ambient shadow for clean white cards.
+  static List<BoxShadow> softShadow({Color color = const Color(0x0D0F172A)}) => [
+        BoxShadow(color: color, blurRadius: 18, offset: const Offset(0, 6)),
+        const BoxShadow(color: Color(0x060F172A), blurRadius: 3, offset: Offset(0, 1)),
       ];
 
-  /// Reusable true-gradient primary button (supports disabled + loading states).
+  /// Subtle floating elevation for map overlays and bottom sheets.
+  static List<BoxShadow> floatingShadow() => const [
+        BoxShadow(color: Color(0x1C0F172A), blurRadius: 20, offset: Offset(0, 6)),
+        BoxShadow(color: Color(0x0A0F172A), blurRadius: 4, offset: Offset(0, 2)),
+      ];
+
+  /// Refined primary button (supports disabled + loading states).
   static Widget gradientButton({
     required String label,
     required VoidCallback? onPressed,
@@ -114,14 +177,14 @@ class ManipurTheme {
           gradient: gradient ?? buttonGradient,
           borderRadius: BorderRadius.circular(14),
           boxShadow: enabled
-              ? [
-                  const BoxShadow(
-                    color: Color(0x331D4ED8),
-                    blurRadius: 14,
-                    offset: Offset(0, 6),
+              ? const [
+                  BoxShadow(
+                    color: Color(0x241A56DB),
+                    blurRadius: 12,
+                    offset: Offset(0, 5),
                   ),
                 ]
-              : [],
+              : const [],
         ),
         child: Material(
           color: Colors.transparent,
@@ -142,7 +205,7 @@ class ManipurTheme {
                         mainAxisSize: MainAxisSize.min,
                         children: [
                           if (icon != null) ...[
-                            Icon(icon, color: Colors.white, size: 20),
+                            Icon(icon, color: Colors.white, size: 19),
                             const SizedBox(width: 8),
                           ],
                           Text(
@@ -151,7 +214,7 @@ class ManipurTheme {
                               color: Colors.white,
                               fontSize: 15,
                               fontWeight: FontWeight.w700,
-                              letterSpacing: 0.2,
+                              letterSpacing: 0.15,
                             ),
                           ),
                         ],
@@ -170,19 +233,19 @@ class ManipurTheme {
         children: [
           Column(
             children: [
-              const SizedBox(height: 4),
+              const SizedBox(height: 5),
               Container(
-                width: 10,
-                height: 10,
+                width: 9,
+                height: 9,
                 decoration: const BoxDecoration(color: Color(0xFF16A34A), shape: BoxShape.circle),
               ),
-              Container(width: 2, height: 22, color: const Color(0xFFCBD5E1)),
+              Container(width: 1.5, height: 22, color: borderStrong),
               Container(
-                width: 10,
-                height: 10,
+                width: 9,
+                height: 9,
                 decoration: BoxDecoration(
                   color: primaryBlue,
-                  borderRadius: BorderRadius.circular(3),
+                  borderRadius: BorderRadius.circular(2.5),
                 ),
               ),
             ],
@@ -192,9 +255,19 @@ class ManipurTheme {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text(pickup, style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w600, color: ink)),
-                const SizedBox(height: 14),
-                Text(drop, style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w600, color: ink)),
+                Text(
+                  pickup,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600, color: ink),
+                ),
+                const SizedBox(height: 12),
+                Text(
+                  drop,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600, color: ink),
+                ),
               ],
             ),
           ),
@@ -210,11 +283,12 @@ class ManipurTheme {
       colorScheme: ColorScheme.fromSeed(
         seedColor: primaryBlue,
         primary: primaryBlue,
-        secondary: primaryBlueLight,
+        secondary: transitColor,
         error: danger,
         surface: Colors.white,
       ),
       scaffoldBackgroundColor: surface,
+      dividerColor: border,
       appBarTheme: const AppBarTheme(
         backgroundColor: Colors.transparent,
         surfaceTintColor: Colors.transparent,
@@ -222,13 +296,37 @@ class ManipurTheme {
         elevation: 0,
         scrolledUnderElevation: 0,
         centerTitle: false,
-        titleTextStyle: TextStyle(fontSize: 19, fontWeight: FontWeight.w700, color: Colors.white),
+        titleTextStyle: TextStyle(fontSize: 18, fontWeight: FontWeight.w700, color: Colors.white),
+      ),
+      navigationBarTheme: NavigationBarThemeData(
+        backgroundColor: Colors.white,
+        surfaceTintColor: Colors.transparent,
+        indicatorColor: rideBg,
+        elevation: 0,
+        height: 68,
+        labelTextStyle: WidgetStateProperty.resolveWith((states) {
+          final selected = states.contains(WidgetState.selected);
+          return TextStyle(
+            fontSize: 11.5,
+            fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+            color: selected ? primaryBlue : muted,
+            fontFamily: fontFamily,
+          );
+        }),
+        iconTheme: WidgetStateProperty.resolveWith((states) {
+          final selected = states.contains(WidgetState.selected);
+          return IconThemeData(
+            size: 23,
+            color: selected ? primaryBlue : muted,
+          );
+        }),
       ),
       fontFamily: fontFamily,
       textTheme: TextTheme(
-        headlineSmall: TextStyle(fontSize: 22, fontWeight: FontWeight.w800, color: ink, height: height),
-        titleMedium: TextStyle(fontSize: 16, fontWeight: FontWeight.w700, color: ink, height: height),
-        bodyLarge: TextStyle(fontSize: 15, color: ink, height: height),
+        headlineSmall: TextStyle(fontSize: 22, fontWeight: FontWeight.w800, color: ink, height: height, letterSpacing: -0.3),
+        titleLarge: TextStyle(fontSize: 18, fontWeight: FontWeight.w800, color: ink, height: height, letterSpacing: -0.2),
+        titleMedium: TextStyle(fontSize: 15.5, fontWeight: FontWeight.w700, color: ink, height: height),
+        bodyLarge: TextStyle(fontSize: 14.5, color: ink, height: height),
         bodyMedium: TextStyle(fontSize: 13, color: muted, height: height),
       ),
       elevatedButtonTheme: ElevatedButtonThemeData(
@@ -244,7 +342,7 @@ class ManipurTheme {
       outlinedButtonTheme: OutlinedButtonThemeData(
         style: OutlinedButton.styleFrom(
           foregroundColor: primaryBlue,
-          side: const BorderSide(color: Color(0xFFBFDBFE), width: 1.2),
+          side: const BorderSide(color: borderStrong, width: 1.1),
           minimumSize: const Size.fromHeight(46),
           shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
           textStyle: TextStyle(fontSize: 14, fontWeight: FontWeight.w600, fontFamily: fontFamily),
@@ -272,7 +370,7 @@ class ManipurTheme {
         elevation: 0,
         margin: EdgeInsets.zero,
         shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(18),
+          borderRadius: BorderRadius.circular(16),
           side: const BorderSide(color: border, width: 1),
         ),
       ),
@@ -281,3 +379,8 @@ class ManipurTheme {
 }
 
 String formatInr(int paise) => '₹${(paise / 100).toStringAsFixed(2)}';
+
+String formatInrCompact(int paise) {
+  if (paise % 100 == 0) return '₹${paise ~/ 100}';
+  return '₹${(paise / 100).toStringAsFixed(2)}';
+}

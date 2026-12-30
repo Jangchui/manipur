@@ -7,6 +7,7 @@ import 'package:latlong2/latlong.dart';
 import '../api_client.dart';
 import '../models.dart';
 import '../theme.dart';
+import 'local_geo_map_layers.dart';
 
 /// Shared styling for available nearby vehicle markers across map widgets.
 IconData nearbyVehicleIcon(String category) {
@@ -112,6 +113,7 @@ class LiveMapCard extends StatefulWidget {
     double dropLat,
     double dropLng,
   )? routeFetcher;
+  final bool? useLocalGpkgMap;
 
   const LiveMapCard({
     super.key,
@@ -141,6 +143,7 @@ class LiveMapCard extends StatefulWidget {
     this.focusLng,
     this.apiClient,
     this.routeFetcher,
+    this.useLocalGpkgMap,
   });
 
   @override
@@ -162,6 +165,95 @@ class _LiveMapCardState extends State<LiveMapCard> {
   bool? _routeLoading;
   int? _routeRequestSeq;
   Map<String, RoutePathModel>? _routeCache;
+  Timer? _vectorDebounce;
+  MapVectorFeaturesModel? _vectorData;
+  LatLngBounds? _loadedVectorBounds;
+  int? _loadedVectorZoomBucket;
+  int? _vectorRequestSeq;
+  bool? _localModeOverride;
+  bool? _gpkgUnavailable;
+
+  bool get _usingLocalGpkg {
+    if (widget.apiClient == null || _gpkgUnavailable == true) return false;
+    return _localModeOverride ?? (widget.useLocalGpkgMap ?? true);
+  }
+
+  void _scheduleVectorFetch({bool force = false}) {
+    if (!_usingLocalGpkg) return;
+    _vectorDebounce?.cancel();
+    _vectorDebounce = Timer(const Duration(milliseconds: 140), () {
+      _fetchVectorForCurrentCamera(force: force);
+    });
+  }
+
+  Future<void> _fetchVectorForCurrentCamera({bool force = false}) async {
+    final api = widget.apiClient;
+    if (!mounted || api == null || !_usingLocalGpkg) return;
+    LatLngBounds visible;
+    double zoom;
+    try {
+      visible = _mapCtrl.camera.visibleBounds;
+      zoom = _mapCtrl.camera.zoom;
+    } catch (_) {
+      final center = _lastCenter ?? _computeCenter();
+      zoom = _zoom;
+      final dLat = 0.025 * (14.0 / zoom.clamp(9.0, 18.0));
+      final dLng = 0.032 * (14.0 / zoom.clamp(9.0, 18.0));
+      visible = LatLngBounds(
+        LatLng(center.latitude - dLat, center.longitude - dLng),
+        LatLng(center.latitude + dLat, center.longitude + dLng),
+      );
+    }
+
+    final zBucket = (zoom * 2.0).round();
+    final loaded = _loadedVectorBounds;
+    if (!force &&
+        loaded != null &&
+        _loadedVectorZoomBucket == zBucket &&
+        loaded.contains(visible.southWest) &&
+        loaded.contains(visible.northEast)) {
+      return;
+    }
+
+    final latSpan = (visible.north - visible.south).abs().clamp(0.004, 1.5);
+    final lngSpan = (visible.east - visible.west).abs().clamp(0.004, 1.8);
+    final padLat = latSpan * 0.35;
+    final padLng = lngSpan * 0.35;
+    final minLat = (visible.south - padLat).clamp(-90.0, 90.0);
+    final maxLat = (visible.north + padLat).clamp(-90.0, 90.0);
+    final minLng = (visible.west - padLng).clamp(-180.0, 180.0);
+    final maxLng = (visible.east + padLng).clamp(-180.0, 180.0);
+
+    final seq = (_vectorRequestSeq ?? 0) + 1;
+    _vectorRequestSeq = seq;
+    try {
+      final res = await api.getMapFeatures(
+        minLat: minLat,
+        minLng: minLng,
+        maxLat: maxLat,
+        maxLng: maxLng,
+        zoom: zoom,
+      );
+      if (!mounted || seq != _vectorRequestSeq) return;
+      if (!res.available) {
+        setState(() {
+          _gpkgUnavailable = true;
+          _vectorData = null;
+        });
+        return;
+      }
+      setState(() {
+        _vectorData = res;
+        _loadedVectorBounds = LatLngBounds(
+          LatLng(minLat, minLng),
+          LatLng(maxLat, maxLng),
+        );
+        _loadedVectorZoomBucket = zBucket;
+      });
+    } catch (_) {
+      // Keep previous cached vector features visible on transient errors
+    }
+  }
 
   bool get _hasRouteClient =>
       widget.routeFetcher != null || widget.apiClient != null;
@@ -293,6 +385,9 @@ class _LiveMapCardState extends State<LiveMapCard> {
   void initState() {
     super.initState();
     _syncRoute(fromInit: true);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _fetchVectorForCurrentCamera(force: true);
+    });
   }
 
   LatLng _computeCenter() {
@@ -354,6 +449,10 @@ class _LiveMapCardState extends State<LiveMapCard> {
         widget.routeFetcher != oldWidget.routeFetcher) {
       _syncRoute();
     }
+    if (widget.apiClient != oldWidget.apiClient && widget.apiClient != null) {
+      _gpkgUnavailable = false;
+      _scheduleVectorFetch(force: true);
+    }
     final nextVersion = widget.focusVersion;
     if (nextVersion != null &&
         nextVersion > 0 &&
@@ -373,6 +472,7 @@ class _LiveMapCardState extends State<LiveMapCard> {
   @override
   void dispose() {
     _routeDebounce?.cancel();
+    _vectorDebounce?.cancel();
     _centerDebounce?.cancel();
     _mapCtrl.dispose();
     super.dispose();
@@ -381,6 +481,9 @@ class _LiveMapCardState extends State<LiveMapCard> {
   void _onMapPositionChanged(MapCamera cam, bool hasGesture) {
     _zoom = cam.zoom;
     _lastCenter = cam.center;
+    if (_usingLocalGpkg) {
+      _scheduleVectorFetch();
+    }
     final useCenterPin = widget.centerPinMode == true;
     final callback = widget.onCenterLocationChanged;
     if (!useCenterPin || callback == null || !hasGesture) return;
@@ -645,38 +748,84 @@ class _LiveMapCardState extends State<LiveMapCard> {
               initialZoom: _zoom,
               minZoom: 10,
               maxZoom: 19,
+              backgroundColor: LocalGeoMapLayers.backgroundColor,
+              onMapReady: () => _fetchVectorForCurrentCamera(force: true),
               onPositionChanged: _onMapPositionChanged,
               onTap: (!useCenterPin && widget.onMapTap != null)
                   ? (_, latLng) => widget.onMapTap!(latLng.latitude, latLng.longitude)
                   : null,
             ),
             children: [
-              TileLayer(
-                urlTemplate: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
-                maxNativeZoom: 19,
-                userAgentPackageName: widget.userAgentPackageName,
-              ),
+              if (_usingLocalGpkg)
+                ...LocalGeoMapLayers.buildLayers(
+                  data: _vectorData,
+                  zoom: _zoom,
+                )
+              else
+                TileLayer(
+                  urlTemplate: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+                  maxNativeZoom: 19,
+                  userAgentPackageName: widget.userAgentPackageName,
+                ),
               if (polylines.isNotEmpty) PolylineLayer(polylines: polylines),
               MarkerLayer(markers: markers),
             ],
           ),
 
-          // Compact OpenStreetMap attribution pill
+          // Compact basemap attribution + GPKG/OSM switcher pill
           Positioned(
             left: 10,
             bottom: (widget.actionLabel != null && widget.onActionTap != null) ? 46 : 8,
-            child: IgnorePointer(
-              child: Container(
-                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                decoration: BoxDecoration(
-                  color: Colors.white.withValues(alpha: 0.78),
-                  borderRadius: BorderRadius.circular(4),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (widget.apiClient != null && _gpkgUnavailable != true) ...[
+                  GestureDetector(
+                    onTap: () {
+                      final next = !_usingLocalGpkg;
+                      setState(() => _localModeOverride = next);
+                      if (next) _fetchVectorForCurrentCamera(force: true);
+                    },
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                      decoration: BoxDecoration(
+                        color: _usingLocalGpkg
+                            ? ManipurTheme.primaryBlue.withValues(alpha: 0.90)
+                            : Colors.white.withValues(alpha: 0.90),
+                        borderRadius: BorderRadius.circular(4),
+                        border: Border.all(
+                          color: _usingLocalGpkg
+                              ? ManipurTheme.primaryBlue
+                              : ManipurTheme.border,
+                          width: 0.8,
+                        ),
+                      ),
+                      child: Text(
+                        _usingLocalGpkg ? 'LOCAL GPKG' : 'OSM LIVE',
+                        style: TextStyle(
+                          fontSize: 8.5,
+                          fontWeight: FontWeight.w800,
+                          color: _usingLocalGpkg ? Colors.white : ManipurTheme.ink,
+                        ),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 4),
+                ],
+                IgnorePointer(
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                    decoration: BoxDecoration(
+                      color: Colors.white.withValues(alpha: 0.80),
+                      borderRadius: BorderRadius.circular(4),
+                    ),
+                    child: const Text(
+                      '© OpenStreetMap',
+                      style: TextStyle(fontSize: 9, fontWeight: FontWeight.w600, color: ManipurTheme.muted),
+                    ),
+                  ),
                 ),
-                child: const Text(
-                  '© OpenStreetMap',
-                  style: TextStyle(fontSize: 9, fontWeight: FontWeight.w600, color: ManipurTheme.muted),
-                ),
-              ),
+              ],
             ),
           ),
 

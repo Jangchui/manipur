@@ -31,6 +31,9 @@ OSRM_ENABLED = os.environ.get("OSRM_ENABLED", "1") == "1"
 OSRM_BASE_URL = os.environ.get("OSRM_BASE_URL", "https://router.project-osrm.org").rstrip("/")
 OSRM_PROFILE = os.environ.get("OSRM_PROFILE", "driving").strip().lower()
 OSRM_TIMEOUT_S = float(os.environ.get("OSRM_TIMEOUT_S", "4.0"))
+GPKG_MAP_ENABLED = os.environ.get("GPKG_MAP_ENABLED", "1") == "1"
+GPKG_ROUTING_ENABLED = os.environ.get("GPKG_ROUTING_ENABLED", "1") == "1"
+GPKG_ROUTING_PRIMARY = os.environ.get("GPKG_ROUTING_PRIMARY", "1") == "1"
 
 # Regulatory & commercial rules (verified late-2026 baseline)
 # Edit these to live-test quote / ledger math instantly!
@@ -43,6 +46,43 @@ CANCEL_FEE_CAP_PAISE = 10000   # Max ₹100
 MAX_CASH_OWED_PAISE = 100000   # Auto-pause cash offers at ₹1,000 owed
 QUOTE_TTL_SECONDS = 300        # 5 minutes
 OFFER_TTL_SECONDS = 30         # 30 seconds
+
+# Food delivery rules (Section 9(5) deemed-supplier 5% GST, zero TCS)
+FOOD_COMMISSION_BPS = 1500            # 15.00%
+FOOD_DELIVERY_BASE_PAISE = 2500       # ₹25 base (first 2 km)
+FOOD_DELIVERY_BASE_DIST_M = 2000
+FOOD_DELIVERY_PER_KM_PAISE = 800      # ₹8 / km
+FOOD_DEFAULT_PACKAGING_PAISE = 1000   # ₹10 default packaging fee
+FOOD_DISPATCH_BUFFER_MIN = 2          # Safety buffer before food is ready
+FOOD_OFFER_TTL_SECONDS = 45           # 45 seconds for driver to accept food offer
+
+# Parcel / Courier delivery rules (Section 9(5) deemed-supplier 5% GST, zero TCS)
+PARCEL_COMMISSION_BPS = 1500          # 15.00%
+PARCEL_OFFER_TTL_SECONDS = 45         # 45 seconds for driver to accept parcel offer
+PARCEL_BASE_DIST_M = 2000             # First 2 km included in base fee
+PARCEL_SIZE_TIERS = {
+    "SMALL": {
+        "label": "Small Packet",
+        "weightHint": "Up to 2 kg (docs, keys, small box)",
+        "maxWeightKg": 2.0,
+        "base_paise": 3000,           # ₹30 base
+        "per_km_paise": 1000,         # ₹10 / km
+    },
+    "MEDIUM": {
+        "label": "Medium Box",
+        "weightHint": "2–5 kg (bag, groceries, parcels)",
+        "maxWeightKg": 5.0,
+        "base_paise": 4500,           # ₹45 base
+        "per_km_paise": 1200,         # ₹12 / km
+    },
+    "LARGE": {
+        "label": "Large Parcel",
+        "weightHint": "5–15 kg (carton, bulky goods)",
+        "maxWeightKg": 15.0,
+        "base_paise": 7000,           # ₹70 base
+        "per_km_paise": 1600,         # ₹16 / km
+    },
+}
 
 # Default vehicle fare rules (integer paise — ₹1.00 = 100 paise)
 VEHICLE_RATES = {

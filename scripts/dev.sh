@@ -22,6 +22,14 @@ case "$CMD" in
     shift || true
     exec "$ROOT/scripts/linux_dev.sh" provider "$@"
     ;;
+  provider2|merchant|restaurant)
+    shift || true
+    exec "$ROOT/scripts/linux_dev.sh" provider2 "$@"
+    ;;
+  provider3|courier|parcel)
+    shift || true
+    exec "$ROOT/scripts/linux_dev.sh" provider3 "$@"
+    ;;
   android|app|android-both)
     shift || true
     exec "$ROOT/scripts/android_dev.sh" both "$@"
@@ -53,7 +61,7 @@ case "$CMD" in
     exec python3 "$ROOT/scripts/watch_and_test.py" "http://127.0.0.1:$PORT"
     ;;
   *)
-    echo "Usage: ./scripts/dev.sh [fresh|both|linux|customer|provider|android|android-customer|android-provider|server|reset|test|test-iso|test-tax|watch]"
+    echo "Usage: ./scripts/dev.sh [fresh|both|linux|customer|provider|provider2|provider3|android|android-customer|android-provider|server|reset|test|test-iso|test-tax|watch]"
     exit 1
     ;;
 esac

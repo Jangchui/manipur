@@ -61,6 +61,16 @@ class _DropPinScreenState extends State<DropPinScreen> {
   String _pickupTip = '';
   String? _landmarkId;
   List<NearbyVehicleModel> _nearbyVehicles = const [];
+  Timer? _vectorDebounce;
+  MapVectorFeaturesModel? _vectorData;
+  LatLngBounds? _loadedVectorBounds;
+  int? _loadedVectorZoomBucket;
+  int? _vectorRequestSeq;
+  bool? _localModeOverride;
+  bool? _gpkgUnavailable;
+
+  bool get _usingLocalGpkg =>
+      _gpkgUnavailable != true && (_localModeOverride ?? true);
 
   @override
   void initState() {
@@ -69,18 +79,89 @@ class _DropPinScreenState extends State<DropPinScreen> {
     _isPickup = widget.isPickup;
     _nearbyVehicles = widget.initialNearbyVehicles;
     _resolve(_center);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _fetchVectorForCurrentCamera(force: true);
+    });
   }
 
   @override
   void dispose() {
     _debounce?.cancel();
+    _vectorDebounce?.cancel();
     _mapCtrl.dispose();
     super.dispose();
+  }
+
+  void _scheduleVectorFetch() {
+    if (!_usingLocalGpkg) return;
+    _vectorDebounce?.cancel();
+    _vectorDebounce = Timer(const Duration(milliseconds: 140), () {
+      _fetchVectorForCurrentCamera();
+    });
+  }
+
+  Future<void> _fetchVectorForCurrentCamera({bool force = false}) async {
+    if (!mounted || !_usingLocalGpkg) return;
+    LatLngBounds visible;
+    double zoom;
+    try {
+      visible = _mapCtrl.camera.visibleBounds;
+      zoom = _mapCtrl.camera.zoom;
+    } catch (_) {
+      zoom = _zoom;
+      visible = LatLngBounds(
+        LatLng(_center.latitude - 0.02, _center.longitude - 0.025),
+        LatLng(_center.latitude + 0.02, _center.longitude + 0.025),
+      );
+    }
+    final zBucket = (zoom * 2.0).round();
+    final loaded = _loadedVectorBounds;
+    if (!force &&
+        loaded != null &&
+        _loadedVectorZoomBucket == zBucket &&
+        loaded.contains(visible.southWest) &&
+        loaded.contains(visible.northEast)) {
+      return;
+    }
+    final latSpan = (visible.north - visible.south).abs().clamp(0.004, 1.5);
+    final lngSpan = (visible.east - visible.west).abs().clamp(0.004, 1.8);
+    final minLat = (visible.south - latSpan * 0.35).clamp(-90.0, 90.0);
+    final maxLat = (visible.north + latSpan * 0.35).clamp(-90.0, 90.0);
+    final minLng = (visible.west - lngSpan * 0.35).clamp(-180.0, 180.0);
+    final maxLng = (visible.east + lngSpan * 0.35).clamp(-180.0, 180.0);
+    final seq = (_vectorRequestSeq ?? 0) + 1;
+    _vectorRequestSeq = seq;
+    try {
+      final res = await widget.api.getMapFeatures(
+        minLat: minLat,
+        minLng: minLng,
+        maxLat: maxLat,
+        maxLng: maxLng,
+        zoom: zoom,
+      );
+      if (!mounted || seq != _vectorRequestSeq) return;
+      if (!res.available) {
+        setState(() {
+          _gpkgUnavailable = true;
+          _vectorData = null;
+        });
+        return;
+      }
+      setState(() {
+        _vectorData = res;
+        _loadedVectorBounds = LatLngBounds(
+          LatLng(minLat, minLng),
+          LatLng(maxLat, maxLng),
+        );
+        _loadedVectorZoomBucket = zBucket;
+      });
+    } catch (_) {}
   }
 
   void _onPositionChanged(MapCamera camera, bool hasGesture) {
     _center = camera.center;
     _zoom = camera.zoom;
+    _scheduleVectorFetch();
     if (!_isMoving) {
       setState(() => _isMoving = true);
     }
@@ -180,14 +261,22 @@ class _DropPinScreenState extends State<DropPinScreen> {
               initialZoom: _zoom,
               minZoom: 10,
               maxZoom: 19,
+              backgroundColor: LocalGeoMapLayers.backgroundColor,
+              onMapReady: () => _fetchVectorForCurrentCamera(force: true),
               onPositionChanged: _onPositionChanged,
             ),
             children: [
-              TileLayer(
-                urlTemplate: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
-                maxNativeZoom: 19,
-                userAgentPackageName: 'com.manipur.superapp.customer',
-              ),
+              if (_usingLocalGpkg)
+                ...LocalGeoMapLayers.buildLayers(
+                  data: _vectorData,
+                  zoom: _zoom,
+                )
+              else
+                TileLayer(
+                  urlTemplate: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+                  maxNativeZoom: 19,
+                  userAgentPackageName: 'com.manipur.superapp.customer',
+                ),
               MarkerLayer(
                 markers: [
                   ...widget.landmarks.map(
@@ -368,6 +457,49 @@ class _DropPinScreenState extends State<DropPinScreen> {
             ),
           ),
 
+          // Basemap switcher pill (Local GeoPackage vs OSM)
+          if (_gpkgUnavailable != true)
+            Positioned(
+              left: 14,
+              bottom: 215,
+              child: GestureDetector(
+                onTap: () {
+                  final next = !_usingLocalGpkg;
+                  setState(() => _localModeOverride = next);
+                  if (next) _fetchVectorForCurrentCamera(force: true);
+                },
+                child: Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                  decoration: BoxDecoration(
+                    color: _usingLocalGpkg
+                        ? ManipurTheme.primaryBlue
+                        : Colors.white.withValues(alpha: 0.96),
+                    borderRadius: BorderRadius.circular(999),
+                    boxShadow: const [BoxShadow(color: Color(0x220F172A), blurRadius: 8)],
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(
+                        _usingLocalGpkg ? Icons.storage_rounded : Icons.public_rounded,
+                        size: 13,
+                        color: _usingLocalGpkg ? Colors.white : ManipurTheme.ink,
+                      ),
+                      const SizedBox(width: 5),
+                      Text(
+                        _usingLocalGpkg ? 'Local Map' : 'OSM Live',
+                        style: TextStyle(
+                          fontSize: 11,
+                          fontWeight: FontWeight.w800,
+                          color: _usingLocalGpkg ? Colors.white : ManipurTheme.ink,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+
           // Map Controls (Zoom +/- & Recenter)
           Positioned(
             right: 14,
@@ -389,12 +521,12 @@ class _DropPinScreenState extends State<DropPinScreen> {
             right: 0,
             bottom: 0,
             child: Container(
-              padding: const EdgeInsets.fromLTRB(20, 16, 20, 20),
+              padding: const EdgeInsets.fromLTRB(20, 10, 20, 20),
               decoration: const BoxDecoration(
                 color: Colors.white,
                 borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
                 boxShadow: [
-                  BoxShadow(color: Color(0x220F172A), blurRadius: 20, offset: Offset(0, -6)),
+                  BoxShadow(color: Color(0x1F0F172A), blurRadius: 24, offset: Offset(0, -6)),
                 ],
               ),
               child: SafeArea(
@@ -405,6 +537,17 @@ class _DropPinScreenState extends State<DropPinScreen> {
                     mainAxisSize: MainAxisSize.min,
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
+                      Center(
+                        child: Container(
+                          width: 38,
+                          height: 4,
+                          margin: const EdgeInsets.only(bottom: 12),
+                          decoration: BoxDecoration(
+                            color: ManipurTheme.borderStrong,
+                            borderRadius: BorderRadius.circular(999),
+                          ),
+                        ),
+                      ),
                       Row(
                         children: [
                           Container(
